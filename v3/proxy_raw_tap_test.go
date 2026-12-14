@@ -265,25 +265,28 @@ func TestRawTapTruncates(t *testing.T) {
 	readFull(t, conn, len(response))
 }
 
+// deadAddr returns a port nobody listens on.
+func deadAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(): %v", err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	return addr
+}
+
+// readBody is a request modifier that reads the body and puts it back.
+func readBody(req *http.Request) {
+	_, body := putBack(req.Body)
+	req.Body = body
+}
+
 // A request the proxy did not write to an origin is told with the bytes it
 // would have been written with: one it answers itself, and one whose origin
 // it cannot reach. One whose head cannot be made is not told.
 func TestRawTapUnsentRequests(t *testing.T) {
-	// deadAddr is a port nobody listens on.
-	deadAddr := func(t *testing.T) string {
-		t.Helper()
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("net.Listen(): %v", err)
-		}
-		addr := l.Addr().String()
-		l.Close()
-		return addr
-	}
-	readBody := func(req *http.Request) {
-		_, body := putBack(req.Body)
-		req.Body = body
-	}
 	cases := []struct {
 		name    string
 		request string
@@ -333,6 +336,56 @@ func TestRawTapUnsentRequests(t *testing.T) {
 			want := strings.ReplaceAll(tc.want, "DEAD", dead)
 			if c := waitTap(t, taps); c.wire != want || !c.complete {
 				t.Errorf("RawTap got %q (complete %v), want %q", c.wire, c.complete, want)
+			}
+		})
+	}
+}
+
+// No more than the tap limit is kept of a request the proxy did not write
+// either: what it is told of one with a body is cut off at the limit.
+func TestRawTapTruncatesUnsent(t *testing.T) {
+	const request = "POST / HTTP/1.1\r\nHost: DEAD\r\nContent-Length: 5\r\n\r\nhello"
+	const chunked = "POST / HTTP/1.1\r\nHost: DEAD\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+	replaced := func(framing string) func(*http.Request) {
+		return func(req *http.Request) {
+			io.ReadAll(req.Body)
+			req.Body = io.NopCloser(strings.NewReader("hello"))
+			if framing == "chunked" {
+				req.ContentLength, req.TransferEncoding = -1, []string{"chunked"}
+			}
+		}
+	}
+	cases := []struct {
+		name string
+		edit func(*http.Request)
+		sent string // what the request would have been written as
+	}{
+		{"body read by a modifier", readBody, request},
+		{"body put in place by a modifier", replaced("length"), request},
+		{"body put in place by a modifier, chunked", replaced("chunked"), chunked},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			taps := make(chan tapCall, 4)
+			p, addr := rawProxy(t)
+			tm := martiantest.NewModifier()
+			tm.RequestFunc(tc.edit)
+			p.SetRequestModifier(tm)
+			p.RawTap = func(req *http.Request, wire []byte, complete bool) {
+				taps <- tapCall{string(wire), complete}
+			}
+
+			dead := deadAddr(t)
+			sent := strings.ReplaceAll(tc.sent, "DEAD", dead)
+			p.RawTapLimit = int64(len(sent) - 3)
+			conn := dialProxy(t, addr)
+			write(t, conn, strings.ReplaceAll(request, "DEAD", dead))
+			if head := readHead(t, conn); !strings.HasPrefix(head, "HTTP/1.1 ") {
+				t.Errorf("the client got %q, want a response", head)
+			}
+			want := sent[:len(sent)-3]
+			if c := waitTap(t, taps); c.wire != want || c.complete {
+				t.Errorf("RawTap got %q (complete %v), want %q, incomplete", c.wire, c.complete, want)
 			}
 		})
 	}

@@ -113,10 +113,9 @@ func draining(length int, response string, done chan<- struct{}) func(net.Conn) 
 }
 
 // How much memory a body costs depends on who reads it. These are the
-// arrangements snake-xx's handler makes.
+// arrangements snake-xx's handler makes. The body is measured at 1 MiB, which
+// fits what is made room for in advance, and at 32 MiB, which does not.
 func TestRawAnalysisMemoryOfABody(t *testing.T) {
-	const size = 32 << 20
-
 	read := func(tm *martiantest.Modifier) {
 		tm.ResponseFunc(func(res *http.Response) { io.ReadAll(res.Body) })
 	}
@@ -159,58 +158,60 @@ func TestRawAnalysisMemoryOfABody(t *testing.T) {
 		{"a request a modifier reads and puts back seekable", putBackSeekable, false, false},
 		{"a request a modifier that does not read it", noop, false, true},
 	}
-	for _, tc := range cases {
-		isResponse := strings.HasPrefix(tc.name, "a response")
-		t.Run(tc.name, func(t *testing.T) {
-			p, addr := rawProxy(t)
-			if tc.mod != nil {
-				tm := martiantest.NewModifier()
-				tc.mod(tm)
-				p.SetRequestModifier(tm)
-				p.SetResponseModifier(tm)
-			}
-			if tc.tap {
-				p.RawTap = func(req *http.Request, wire []byte, complete bool) {}
-			}
-			conn := dialProxy(t, addr)
+	for _, size := range []int{1 << 20, 32 << 20} {
+		for _, tc := range cases {
+			isResponse := strings.HasPrefix(tc.name, "a response")
+			t.Run(fmt.Sprintf("%d MiB/%s", size>>20, tc.name), func(t *testing.T) {
+				p, addr := rawProxy(t)
+				if tc.mod != nil {
+					tm := martiantest.NewModifier()
+					tc.mod(tm)
+					p.SetRequestModifier(tm)
+					p.SetResponseModifier(tm)
+				}
+				if tc.tap {
+					p.RawTap = func(req *http.Request, wire []byte, complete bool) {}
+				}
+				conn := dialProxy(t, addr)
 
-			var use memoryUse
-			if isResponse {
-				o := origin(t, func(conn net.Conn) {
-					if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
-						return
-					}
-					fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", size)
-					writeBody(conn, size)
-				})
-				use = measure(func() {
-					write(t, conn, "GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
-					readHead(t, conn)
-					if n, err := io.CopyN(io.Discard, conn, size); err != nil || n != int64(size) {
-						t.Errorf("the client received %d of %d bytes: %v", n, size, err)
-					}
-				})
-			} else {
-				done := make(chan struct{}, 1)
-				o, setHandler := pendingOrigin(t)
-				head := fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", o, size)
-				setHandler(draining(len(head)+size, response0, done))
-				use = measure(func() {
-					write(t, conn, head)
-					writeBody(conn, size)
-					select {
-					case <-done:
-					case <-time.After(rawTestTimeout):
-						t.Fatal("the origin did not receive the request")
-					}
-					readFull(t, conn, len(response0))
-				})
-			}
-			report(t, use, size)
-			if tc.streamed && use.peak >= 4<<20 {
-				t.Errorf("a body that is passed on as it comes took %.1f MiB of heap", float64(use.peak)/(1<<20))
-			}
-		})
+				var use memoryUse
+				if isResponse {
+					o := origin(t, func(conn net.Conn) {
+						if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+							return
+						}
+						fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n", size)
+						writeBody(conn, size)
+					})
+					use = measure(func() {
+						write(t, conn, "GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+						readHead(t, conn)
+						if n, err := io.CopyN(io.Discard, conn, int64(size)); err != nil || n != int64(size) {
+							t.Errorf("the client received %d of %d bytes: %v", n, size, err)
+						}
+					})
+				} else {
+					done := make(chan struct{}, 1)
+					o, setHandler := pendingOrigin(t)
+					head := fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", o, size)
+					setHandler(draining(len(head)+size, response0, done))
+					use = measure(func() {
+						write(t, conn, head)
+						writeBody(conn, size)
+						select {
+						case <-done:
+						case <-time.After(rawTestTimeout):
+							t.Fatal("the origin did not receive the request")
+						}
+						readFull(t, conn, len(response0))
+					})
+				}
+				report(t, use, size)
+				if tc.streamed && use.peak >= 4<<20 {
+					t.Errorf("a body that is passed on as it comes took %.1f MiB of heap", float64(use.peak)/(1<<20))
+				}
+			})
+		}
 	}
 }
 

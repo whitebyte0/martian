@@ -329,12 +329,16 @@ func (s *rawSession) sendResponse(up *rawUpstream, res *http.Response, body *raw
 	} else {
 		s.conn.SetWriteDeadline(time.Time{})
 	}
-	// Bytes of the body that are already here go out together with the head.
-	if newBody == nil && body != nil && body.Done() {
-		out = append(out, body.TakeRaw()...)
-	}
+	// Bytes of the body that are already here go out behind the head, in the
+	// same write as far as the buffer takes: they are not joined to it, which
+	// would be a copy of the body.
 	if _, err := s.bw.Write(out); err != nil {
 		return err
+	}
+	if newBody == nil && body != nil {
+		if _, err := s.bw.Write(body.TakeRaw()); err != nil {
+			return err
+		}
 	}
 	if err := s.bw.Flush(); err != nil {
 		return err
@@ -356,11 +360,6 @@ func (s *rawSession) sendResponse(up *rawUpstream, res *http.Response, body *raw
 	}
 	if body == nil {
 		return nil
-	}
-	if raw := body.TakeRaw(); len(raw) > 0 {
-		if _, err := s.conn.Write(raw); err != nil {
-			return err
-		}
 	}
 	if body.Done() {
 		return nil

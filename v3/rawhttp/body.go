@@ -66,6 +66,11 @@ type Body struct {
 	err     error
 }
 
+// maxPresized is the greatest declared length of a body that its length is
+// taken for when room is made for its bytes. A length is the sender's word:
+// a body that never comes costs that much, and no more.
+const maxPresized = 1 << 20
+
 // NewBody returns a Body that reads the body framed by frame from br.
 func NewBody(br *bufio.Reader, frame Frame) *Body {
 	return &Body{br: br, frame: frame, n: frame.Length, state: stChunkSize}
@@ -111,6 +116,12 @@ func (b *Body) readPlain(p []byte) (int, error) {
 	}
 	n, err := b.br.Read(p)
 	if n > 0 {
+		if b.frame.Kind == FramingLength && b.frame.Length <= maxPresized && b.raw.Len() > 0 {
+			// The bytes read before are still here: the body is being read
+			// whole. Room for the rest of it is made at once, going by its
+			// length, instead of being made as the bytes outgrow it.
+			b.raw.Grow(max(int(b.frame.Length)-b.raw.Len(), 0))
+		}
 		b.raw.Write(p[:n])
 		b.nraw += int64(n)
 		b.framed = b.nraw
@@ -329,19 +340,25 @@ func (b *Body) Trailer() http.Header { return b.trailer }
 // SetTrailer sets the map the trailer fields of a chunked body are added to.
 func (b *Body) SetTrailer(h http.Header) { b.trailer = h }
 
+// RawLen returns how many raw bytes were read from the body and not taken yet.
+func (b *Body) RawLen() int { return b.raw.Len() }
+
 // Decoded returns the content read from the body so far. It must be called
-// before any of the raw bytes are taken.
+// before any of the raw bytes are taken, and it is only good until the body
+// is read again: the content of a body that is not chunked is given as it is
+// kept, which is the raw bytes, not a copy of them.
 func (b *Body) Decoded() []byte {
 	raw := b.raw.Bytes()
 	switch b.frame.Kind {
 	case FramingChunked:
-		tmp := &Body{br: bufio.NewReader(bytes.NewReader(raw)), frame: b.frame, state: stChunkSize}
-		data, _ := io.ReadAll(tmp)
-		return data
+		var content bytes.Buffer
+		content.Grow(int(b.nread))
+		io.Copy(&content, &Body{br: bufio.NewReader(bytes.NewReader(raw)), frame: b.frame, state: stChunkSize})
+		return content.Bytes()
 	case FramingLength:
-		return bytes.Clone(raw[:min(b.nread, int64(len(raw)))])
+		return raw[:min(b.nread, int64(len(raw)))]
 	default:
-		return bytes.Clone(raw)
+		return raw
 	}
 }
 

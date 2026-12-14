@@ -46,6 +46,10 @@ const (
 	rawDialTimeout        = 30 * time.Second
 	rawMaxReplayBody      = 8 << 20
 	defaultRawTapLimit    = 32 << 20
+	// rawTrustLength is the greatest Content-Length of a request that is
+	// taken for its size in advance. A request whose body never comes holds
+	// that much, and no more.
+	rawTrustLength = 1 << 20
 	// rawAnswerGrace is how long the response to a request whose body could
 	// not be sent is still waited for.
 	rawAnswerGrace = time.Second
@@ -235,19 +239,51 @@ func (p *Proxy) tapUnsent(ex *rawExchange, out []byte) {
 		return
 	}
 	ex.tapped = true
-	wire := bytes.Clone(out)
+	// As of a request that is written out, no more than the tap limit is kept.
+	w := &rawTapBuffer{limit: p.rawTapLimit()}
+	size := int64(len(out))
+	if ex.newBody == nil && ex.body != nil {
+		size += int64(ex.body.RawLen())
+	}
+	w.buf.Grow(int(min(size, w.limit)))
+	w.Write(out)
 	switch {
 	case ex.newBody != nil:
 		// The body a modifier put in place is written out, to be kept.
-		var buf bytes.Buffer
-		if rawhttp.WriteBody(&buf, ex.newBody, ex.newFrame) == nil && ex.newFrame.Kind == rawhttp.FramingChunked {
-			rawhttp.WriteTrailer(&buf, ex.req.Trailer)
+		if rawhttp.WriteBody(w, ex.newBody, ex.newFrame) == nil && ex.newFrame.Kind == rawhttp.FramingChunked {
+			rawhttp.WriteTrailer(w, ex.req.Trailer)
 		}
-		wire = append(wire, buf.Bytes()...)
 	case ex.body != nil:
-		wire = append(wire, ex.body.TakeRaw()...)
+		w.Write(ex.body.TakeRaw())
 	}
-	p.tap(ex, wire, true)
+	p.tap(ex, w.buf.Bytes(), !w.over)
+}
+
+// rawTapBuffer keeps what is written to it for RawTap, up to limit bytes. The
+// write that goes past the limit keeps what fits of it and stops with
+// errRawTapLimit: what comes after is not read. Only Write goes into it: a
+// way around the limit must not come with the buffer.
+type rawTapBuffer struct {
+	buf   bytes.Buffer
+	limit int64
+	over  bool // more was written than fits
+}
+
+var errRawTapLimit = errors.New("martian: RawTapLimit reached")
+
+func (w *rawTapBuffer) Write(p []byte) (int, error) {
+	room := w.limit - int64(w.buf.Len())
+	if int64(len(p)) <= room {
+		return w.buf.Write(p)
+	}
+	w.over = true
+	if room > 0 {
+		p = p[:room]
+	} else {
+		p = nil
+	}
+	n, _ := w.buf.Write(p)
+	return n, errRawTapLimit
 }
 
 // bodyAtHand reports whether the whole body of ex is here: read, or a body a
@@ -264,14 +300,22 @@ func (p *Proxy) rawTapLimit() int64 {
 }
 
 // wireWriter returns the writer the request ex is written to up with: conn,
-// or one that also keeps the bytes for RawTap.
-func (s *rawSession) wireWriter(up *rawUpstream, ex *rawExchange) io.Writer {
+// or one that also keeps the bytes for RawTap. head is how many bytes of the
+// request were written already.
+func (s *rawSession) wireWriter(up *rawUpstream, ex *rawExchange, head int) io.Writer {
 	ex.wire.Reset()
 	ex.wireOver = false
 	if s.p.RawTap == nil || ex.tapped {
 		return up.conn
 	}
 	ex.wireRoom = s.p.rawTapLimit()
+	// What the head says of the length of the request is taken for it when
+	// that is not too much to take a client's word for: what is kept is made
+	// that large at once, instead of growing as the bytes come.
+	if ex.frame.Kind == rawhttp.FramingLength && ex.frame.Length <= rawTrustLength {
+		room := max(ex.wireRoom-int64(head), 0)
+		ex.wire.Grow(head + int(min(ex.frame.Length, room)))
+	}
 	return &rawWire{w: up.conn, ex: ex}
 }
 
@@ -728,7 +772,7 @@ func reframed(before, now rawhttp.Frame, content io.Reader, orig *rawhttp.Body) 
 	}
 	if content == nil {
 		// Nothing of the body was read: its content is the original's.
-		return io.MultiReader(bytes.NewReader(orig.Decoded()), decodedRest{orig}), true
+		return io.MultiReader(bytes.NewReader(bytes.Clone(orig.Decoded())), decodedRest{orig}), true
 	}
 	return content, false
 }
@@ -761,16 +805,24 @@ func (s *rawSession) send(up *rawUpstream, ex *rawExchange, out []byte) (sent bo
 	if up.target.absForm {
 		out = absoluteForm(out, ex.req, up.target)
 	}
-	// Bytes of the body that are already here go out together with the head.
-	if ex.newBody == nil && ex.body != nil && ex.body.Done() {
-		out = append(out, ex.body.TakeRaw()...)
+	whole := ex.newBody == nil && ex.body != nil && ex.body.Done()
+	// Bytes of the body that are already here go out together with the head
+	// when they are handed on as one: to RawTap, or for a second attempt.
+	// Otherwise sendBody writes them right after it, and nothing of the
+	// request is kept for a second attempt.
+	joined := true
+	if whole {
+		joined = s.p.RawTap != nil || ex.replayable() && len(out)+ex.body.RawLen() <= rawMaxReplayBody
+		if joined {
+			out = append(out, ex.body.TakeRaw()...)
+		}
 	}
 	// When the whole request is here, and what follows it on the connection
 	// is not part of it, a tap is told of it before any of it is written.
 	if ex.newBody == nil && ex.frame.Kind != rawhttp.FramingUnknown && (ex.body == nil || ex.body.Done()) {
 		s.p.tapWritten(ex, out)
 	}
-	w := s.wireWriter(up, ex)
+	w := s.wireWriter(up, ex, len(out))
 	if n, werr := w.Write(out); werr != nil {
 		s.detach(up)
 		// The origin may have closed an idle connection that was just reused.
@@ -783,7 +835,7 @@ func (s *rawSession) send(up *rawUpstream, ex *rawExchange, out []byte) (sent bo
 		}
 		return false, s.failRequest(ex, out, werr)
 	}
-	if ex.replayable() {
+	if ex.replayable() && joined {
 		ex.keepReplay(out)
 	}
 	if err := s.enqueue(up, ex); err != nil {
@@ -946,8 +998,50 @@ func bodyChanged(left io.Reader, orig *rawhttp.Body) (io.Reader, bool) {
 			return left, !equal
 		}
 	}
-	got, _ := io.ReadAll(left)
-	return bytes.NewReader(got), !bytes.Equal(got, decoded)
+	// What the modifier put back is read once, compared with what was read
+	// of the original as it comes: nothing of it is copied while it is the
+	// same content.
+	var same contentCompare
+	same.want = decoded
+	io.Copy(&same, left)
+	switch {
+	case same.diff != nil:
+		return bytes.NewReader(same.diff), true
+	case same.n < len(decoded):
+		return bytes.NewReader(decoded[:same.n]), true
+	}
+	// The original ended: its content stays as it is while it is read again.
+	return bytes.NewReader(decoded), false
+}
+
+// contentCompare reads a body a modifier put back, comparing it with want,
+// the content of the original one. While it is the same nothing is kept: the
+// bytes are the start of want. From the byte that differs on, the content is
+// kept in diff, so that the body can be read again from the start.
+type contentCompare struct {
+	want []byte
+	n    int    // bytes read so far, all the same as want
+	diff []byte // the content read, from the byte that differs
+}
+
+func (c *contentCompare) Write(p []byte) (int, error) {
+	if c.diff != nil {
+		c.diff = append(c.diff, p...)
+		return len(p), nil
+	}
+	n := min(len(p), len(c.want)-c.n)
+	k := n
+	if !bytes.Equal(p[:n], c.want[c.n:c.n+n]) {
+		for k = 0; k < n && p[k] == c.want[c.n+k]; k++ {
+		}
+	}
+	if k == len(p) {
+		c.n += n
+		return len(p), nil
+	}
+	c.diff = append(make([]byte, 0, c.n+len(p)), c.want[:c.n+k]...)
+	c.diff = append(c.diff, p[k:]...)
+	return len(p), nil
 }
 
 // readerLen returns the number of bytes left in r when that is known without

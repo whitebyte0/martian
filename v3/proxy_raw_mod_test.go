@@ -42,6 +42,65 @@ func putBack(r io.Reader) (content []byte, body io.ReadCloser) {
 	return content, io.NopCloser(bytes.NewReader(content))
 }
 
+// A body a modifier read and put back is the original one while its content
+// is the same, wherever a difference would be; what the modifier put back can
+// be read again from the start in every case.
+func TestRawBodyChanged(t *testing.T) {
+	const content = "0123456789abcdefghijklmnopqrstuvwxyz"
+	cases := []struct {
+		name    string
+		given   string // what the modifier puts back
+		differs bool
+	}{
+		{"the same content", content, false},
+		{"a part of it", content[:20], true},
+		{"more than it", content + "!", true},
+		{"another byte in the first piece", "X" + content[1:], true},
+		{"another byte in a later piece", content[:25] + "X" + content[26:], true},
+		{"nothing", "", true},
+	}
+	framings := []struct {
+		name string
+		raw  string
+		term string // the frame's end, after the content
+	}{
+		{"with a length", content, ""},
+		{"chunked", "a\r\n" + content[:10] + "\r\n1a\r\n" + content[10:], "\r\n0\r\n\r\n"},
+	}
+	for _, framing := range framings {
+		for _, tc := range cases {
+			t.Run(framing.name+", "+tc.name, func(t *testing.T) {
+				orig := rawhttp.NewBody(bufio.NewReader(strings.NewReader(framing.raw)), rawhttp.StructFrame(int64(len(content)), nil))
+				if framing.term != "" {
+					orig = rawhttp.NewBody(bufio.NewReader(strings.NewReader(framing.raw+framing.term)), rawhttp.StructFrame(-1, []string{"chunked"}))
+				}
+				if read, err := io.ReadAll(orig); err != nil || string(read) != content {
+					t.Fatalf("the original reads as %q, %v", read, err)
+				}
+				// A reader that gives the content in pieces, as a body that is
+				// decoded on the way does.
+				var left io.Reader = strings.NewReader(tc.given)
+				if len(tc.given) >= 7 {
+					left = io.MultiReader(strings.NewReader(tc.given[:7]), strings.NewReader(tc.given[7:]))
+				}
+				body, changed := bodyChanged(left, orig)
+				if changed != tc.differs {
+					t.Errorf("bodyChanged() says changed %v, want %v", changed, tc.differs)
+				}
+				if body == nil {
+					if tc.differs {
+						t.Fatal("bodyChanged() returned no body for a different one")
+					}
+					return
+				}
+				if got, err := io.ReadAll(body); err != nil || string(got) != tc.given {
+					t.Errorf("the body left behind reads as %q, %v; want %q", got, err, tc.given)
+				}
+			})
+		}
+	}
+}
+
 // Modifiers can record a message the way it was sent, and see what a request
 // they edit will be forwarded as.
 func TestRawHeads(t *testing.T) {

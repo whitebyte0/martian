@@ -244,28 +244,30 @@ func TestRawAnalysisModifierPutsBackSeekableBody(t *testing.T) {
 }
 
 // A request target net/http does not parse may still be one the origin
-// understands: it reaches the origin as it was.
+// understands: it reaches the origin. Of an absolute-form one, the origin
+// gets what follows the authority, as it was written.
 func TestRawAnalysisTargetsNetHTTPRejects(t *testing.T) {
 	const response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
-	for _, line := range []string{
-		"OPTIONS * HTTP/1.1",
-		"GET /a%zz HTTP/1.1",
-		"GET http://[::1/ HTTP/1.1",
-		"GET http://user:pw@ORIGIN/p HTTP/1.1",
+	for _, tc := range []struct{ line, originLine string }{
+		{"OPTIONS * HTTP/1.1", "OPTIONS * HTTP/1.1"},
+		{"GET /a%zz HTTP/1.1", "GET /a%zz HTTP/1.1"},
+		{"GET http://[::1/ HTTP/1.1", "GET / HTTP/1.1"},
+		{"GET http://user:pw@ORIGIN/p HTTP/1.1", "GET /p HTTP/1.1"},
 	} {
-		t.Run(line, func(t *testing.T) {
+		t.Run(tc.line, func(t *testing.T) {
 			got := make(chan []byte, 1)
 			o, setHandler := pendingOrigin(t)
-			request := strings.ReplaceAll(line, "ORIGIN", o) + "\r\nHost: " + o + "\r\n\r\n"
-			setHandler(canned(t, len(request), response, got))
+			request := strings.ReplaceAll(tc.line, "ORIGIN", o) + "\r\nHost: " + o + "\r\n\r\n"
+			want := strings.ReplaceAll(tc.originLine, "ORIGIN", o) + "\r\nHost: " + o + "\r\n\r\n"
+			setHandler(canned(t, len(want), response, got))
 
 			_, addr := rawProxy(t)
 			conn := dialProxy(t, addr)
 			write(t, conn, request)
 			select {
 			case b := <-got:
-				if string(b) != request {
-					t.Errorf("the origin received %q, want %q", b, request)
+				if string(b) != want {
+					t.Errorf("the origin received %q, want %q", b, want)
 				}
 			case <-time.After(rawTestTimeout):
 				t.Fatal("the origin did not receive the request")
@@ -297,9 +299,9 @@ func TestRawAnalysisThroughUpstreamProxyToTLS(t *testing.T) {
 	var handle func(net.Conn)
 	o := tlsOrigin(t, cfg, func(c net.Conn) { handle(c) })
 	_, port, _ := net.SplitHostPort(o)
-	// The request line is the client's, in the absolute-form it sent.
-	sent := "GET https://localhost:" + port + "/p HTTP/1.1\r\nHost: localhost:" + port + "\r\n\r\n"
-	handle = canned(t, len(sent), response, got)
+	// The client writes the address in the request line, as to a proxy; the
+	// origin, at the end of the tunnel, gets only the path.
+	handle = canned(t, len("GET /p HTTP/1.1\r\nHost: localhost:"+port+"\r\n\r\n"), response, got)
 
 	// The upstream proxy is whatever makes a tunnel once it had CONNECT.
 	connects := make(chan string, 2)
@@ -336,7 +338,7 @@ func TestRawAnalysisThroughUpstreamProxyToTLS(t *testing.T) {
 			p.SetRoundTripper(&http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}})
 
 			conn := dialProxy(t, addr)
-			write(t, conn, sent)
+			write(t, conn, "GET https://localhost:"+port+"/p HTTP/1.1\r\nHost: localhost:"+port+"\r\n\r\n")
 			select {
 			case c := <-connects:
 				if c != "localhost:"+port {
@@ -347,8 +349,8 @@ func TestRawAnalysisThroughUpstreamProxyToTLS(t *testing.T) {
 			}
 			select {
 			case b := <-got:
-				if string(b) != sent {
-					t.Errorf("the origin received %q, want %q", b, sent)
+				if want := "GET /p HTTP/1.1\r\nHost: localhost:" + port + "\r\n\r\n"; string(b) != want {
+					t.Errorf("the origin received %q, want %q", b, want)
 				}
 			case <-time.After(rawTestTimeout):
 				t.Fatal("the origin did not receive the request")
@@ -386,6 +388,60 @@ func TestRawAnalysisRawStreamAsksTheProxyFuncWithARequest(t *testing.T) {
 	case <-time.After(rawTestTimeout):
 		t.Fatal("the function was not asked")
 	}
+}
+
+// A browser writes the address in the request line of a plain http request,
+// as clients do to a proxy. An origin server gets the line with only the
+// path, as a browser writes it to one; a proxy the request goes through gets
+// it with the address.
+func TestRawAnalysisAbsoluteFormIsSentInOriginForm(t *testing.T) {
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+
+	t.Run("to an origin server", func(t *testing.T) {
+		got := make(chan []byte, 1)
+		o, setHandler := pendingOrigin(t)
+		want := "GET /p%20ath?q=1 HTTP/1.1\r\nHost: " + o + "\r\nAccept: */*\r\nX-Trace:   keep  \r\n\r\n"
+		setHandler(canned(t, len(want), response, got))
+
+		_, addr := rawProxy(t)
+		conn := dialProxy(t, addr)
+		write(t, conn, "GET http://"+o+"/p%20ath?q=1 HTTP/1.1\r\nHost: "+o+"\r\nAccept: */*\r\nX-Trace:   keep  \r\n\r\n")
+		select {
+		case b := <-got:
+			if string(b) != want {
+				t.Errorf("the origin received %q, want %q", b, want)
+			}
+		case <-time.After(rawTestTimeout):
+			t.Fatal("the origin did not receive the request")
+		}
+		readFull(t, conn, len(response))
+	})
+
+	t.Run("through an upstream proxy", func(t *testing.T) {
+		lines := make(chan string, 1)
+		up := origin(t, func(conn net.Conn) {
+			req, err := http.ReadRequest(bufio.NewReader(conn))
+			if err != nil {
+				return
+			}
+			lines <- req.RequestURI
+			io.WriteString(conn, response)
+		})
+		p, addr := rawProxy(t)
+		p.SetUpstreamProxy(&url.URL{Scheme: "http", Host: up})
+
+		conn := dialProxy(t, addr)
+		write(t, conn, "GET http://example.test/p%20ath?q=1 HTTP/1.1\r\nHost: example.test\r\n\r\n")
+		readFull(t, conn, len(response))
+		select {
+		case r := <-lines:
+			if want := "http://example.test/p%20ath?q=1"; r != want {
+				t.Errorf("the upstream proxy received %q, want %q", r, want)
+			}
+		case <-time.After(rawTestTimeout):
+			t.Fatal("the upstream proxy did not receive the request")
+		}
+	})
 }
 
 // tlsServe starts a TLS listener with cfg, whose connections go to handle,

@@ -94,13 +94,25 @@ func cloneStrings(s []string) []string {
 // at its position, exactly as it was received. What changed is written in
 // place of the original and with its name spelling.
 func ResolveRequest(h *Head, base *RequestView, req *http.Request) ([]byte, error) {
+	return resolveHead(h, base, req, false)
+}
+
+// ResolveRequestOriginForm does what ResolveRequest does, with one
+// difference: a request line in absolute-form, as clients send them to
+// proxies, is written in origin-form, with only what follows the authority,
+// the way a client sends it to an origin server.
+func ResolveRequestOriginForm(h *Head, base *RequestView, req *http.Request) ([]byte, error) {
+	return resolveHead(h, base, req, true)
+}
+
+func resolveHead(h *Head, base *RequestView, req *http.Request, originForm bool) ([]byte, error) {
 	if req.URL == nil {
 		return nil, errors.New("rawhttp: request has no URL")
 	}
 	w := newHeadWriter(h, base.Header, req.Header)
 	w.managedHost = true
 
-	target, err := requestTarget(base, req)
+	target, err := requestTarget(base, req, originForm)
 	if err != nil {
 		return nil, err
 	}
@@ -128,15 +140,21 @@ func ResolveRequest(h *Head, base *RequestView, req *http.Request) ([]byte, erro
 // requestTarget returns the request target to write for req. The target is
 // only rewritten when the part after the authority changed, or when the
 // authority of an absolute-form target changed. A change of the dial target
-// alone leaves it alone.
-func requestTarget(base *RequestView, req *http.Request) (string, error) {
+// alone leaves it alone. In originForm an absolute-form target is written
+// with only what follows its authority.
+func requestTarget(base *RequestView, req *http.Request, originForm bool) (string, error) {
 	absolute := isAbsoluteForm(base.RequestURI)
 	authority := req.Host != base.Host || req.URL.Scheme != base.URL.Scheme
-	if !urlRestChanged(&base.URL, req.URL) && !(absolute && authority) {
-		return base.RequestURI, nil
+	if !urlRestChanged(&base.URL, req.URL) {
+		switch {
+		case !absolute, !originForm && !authority:
+			return base.RequestURI, nil
+		case originForm:
+			return originFormTarget(base.RequestURI), nil
+		}
 	}
 	target := req.URL.RequestURI()
-	if absolute && req.URL.Scheme != "" {
+	if absolute && !originForm && req.URL.Scheme != "" {
 		host := req.Host
 		if host == "" {
 			host = req.URL.Host
@@ -150,6 +168,20 @@ func requestTarget(base *RequestView, req *http.Request) (string, error) {
 		return "", errors.New("rawhttp: cannot write request target")
 	}
 	return target, nil
+}
+
+// originFormTarget cuts the authority off an absolute-form request target.
+// What is left is written as it was.
+func originFormTarget(target string) string {
+	rest := target[strings.Index(target, "://")+3:]
+	i := strings.IndexAny(rest, "/?")
+	if i < 0 {
+		return "/"
+	}
+	if rest[i] == '?' {
+		return "/" + rest[i:]
+	}
+	return rest[i:]
 }
 
 func isAbsoluteForm(target string) bool {

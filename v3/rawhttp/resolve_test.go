@@ -70,6 +70,71 @@ func TestResolveRequestUntouched(t *testing.T) {
 	}
 }
 
+// A client writes an absolute-form request line to a proxy. An origin server
+// gets it in origin-form, with only what follows the authority, written as it
+// was; the rest of the head is as it came.
+func TestResolveRequestOriginForm(t *testing.T) {
+	cases := []struct{ name, in, want string }{
+		{"path and query", "GET http://a/p%20ath?q=1 HTTP/1.1\r\nHost: ignored\r\nX: y\r\n\r\n", "GET /p%20ath?q=1 HTTP/1.1\r\nHost: ignored\r\nX: y\r\n\r\n"},
+		{"no path", "GET http://a HTTP/1.1\r\nHost: a\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\n\r\n"},
+		{"only a query", "GET http://a?q=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /?q=1 HTTP/1.1\r\nHost: a\r\n\r\n"},
+		{"userinfo and port", "GET http://u:pw@a:8080/x HTTP/1.1\r\nHost: a:8080\r\n\r\n", "GET /x HTTP/1.1\r\nHost: a:8080\r\n\r\n"},
+		{"a target net/http rejects", "GET http://[::1/ HTTP/1.1\r\nHost: [::1]\r\nX-A: 1\r\n\r\n", "GET / HTTP/1.1\r\nHost: [::1]\r\nX-A: 1\r\n\r\n"},
+		{"bare lf lines", "GET http://a/x HTTP/1.1\nHost: a\n\n", "GET /x HTTP/1.1\nHost: a\n\n"},
+		{"origin-form stays", "GET /x?q=1 HTTP/1.1\r\nHost: a\r\n\r\n", "GET /x?q=1 HTTP/1.1\r\nHost: a\r\n\r\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, start := readHead(t, tc.in)
+			rl, ok := ParseRequestLine(start)
+			if !ok {
+				t.Fatalf("%q is not a request line", start)
+			}
+			req := &http.Request{Method: rl.Method, RequestURI: rl.Target, Proto: rl.Proto, Header: h.Header()}
+			req.URL = parseLikeProxy(t, rl.Target)
+			req.Host = req.Header.Get("Host")
+			delete(req.Header, "Host")
+			out, err := ResolveRequestOriginForm(h, SnapshotRequest(req), req)
+			if err != nil {
+				t.Fatalf("ResolveRequestOriginForm: %v", err)
+			}
+			if string(out) != tc.want {
+				t.Errorf("got %q, want %q", out, tc.want)
+			}
+		})
+	}
+
+	t.Run("the path was changed", func(t *testing.T) {
+		h, req, base := requestFor(t, "GET http://a/p%20ath?q=1 HTTP/1.1\r\nHost: a\r\n\r\n")
+		req.URL.Path = "/other"
+		out, err := ResolveRequestOriginForm(h, base, req)
+		if err != nil || string(out) != "GET /other?q=1 HTTP/1.1\r\nHost: a\r\n\r\n" {
+			t.Errorf("got %q, %v", out, err)
+		}
+	})
+
+	t.Run("through a proxy the line stays absolute", func(t *testing.T) {
+		raw := "GET http://a/p%20ath?q=1 HTTP/1.1\r\nHost: ignored\r\nX: y\r\n\r\n"
+		h, req, base := requestFor(t, raw)
+		if got := resolveRequest(t, h, base, req); got != raw {
+			t.Errorf("got %q, want %q", got, raw)
+		}
+	})
+}
+
+// parseLikeProxy parses a request target the way the proxy does, whatever
+// net/http makes of it.
+func parseLikeProxy(t *testing.T, target string) *url.URL {
+	t.Helper()
+	if u, err := url.ParseRequestURI(target); err == nil {
+		return u
+	}
+	if u, err := url.Parse(target); err == nil {
+		return u
+	}
+	return &url.URL{Path: target}
+}
+
 func TestResolveRequestEdits(t *testing.T) {
 	t.Run("one value edited", func(t *testing.T) {
 		raw := "POST /p HTTP/1.1\r\nhOsT: a\r\nx-last: zz\r\ncontent-length: 5\r\nX-First: aa\r\n\r\n"

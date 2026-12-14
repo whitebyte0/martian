@@ -142,14 +142,20 @@ func waitBytes(t *testing.T, got <-chan []byte) string {
 // what the origin received and what the client received.
 func wire(t *testing.T, addr, request, response string) (o, toOrigin, toClient string) {
 	t.Helper()
+	return wireSent(t, addr, request, request, response)
+}
+
+// wireSent is wire for a request the proxy does not write as it read it:
+// sent is what the origin is to receive.
+func wireSent(t *testing.T, addr, request, sent, response string) (o, toOrigin, toClient string) {
+	t.Helper()
 	got := make(chan []byte, 4)
 	var handle func(net.Conn)
 	o = origin(t, func(c net.Conn) { handle(c) })
-	sent := strings.ReplaceAll(request, "ORIGIN", o)
-	handle = canned(t, len(sent), response, got)
+	handle = canned(t, len(strings.ReplaceAll(sent, "ORIGIN", o)), response, got)
 
 	conn := dialProxy(t, addr)
-	write(t, conn, sent)
+	write(t, conn, strings.ReplaceAll(request, "ORIGIN", o))
 	return o, waitBytes(t, got), readFull(t, conn, len(response))
 }
 
@@ -162,6 +168,12 @@ func roundtrip(t *testing.T, request, response string) (o, toOrigin, toClient st
 
 func TestRawHTTPRequestsAsIs(t *testing.T) {
 	const response = "HTTP/1.1 200 OK\r\nz-Last: zz\r\nX-First:   aa \r\ncontent-length: 2\r\n\r\nok"
+	// The request line of an absolute-form request is written in origin-form,
+	// as a client writes it to an origin server. That is the one request the
+	// origin does not receive as it was read.
+	sentAs := map[string]string{
+		"absolute-form": "GET /abs?q=1 HTTP/1.1\r\nHost: other.example\r\nX: y\r\n\r\n",
+	}
 	requests := []struct{ name, request string }{
 		{"header order, case and spacing", "GET /p?q=1 HTTP/1.1\r\nHost: ORIGIN\r\nz-Last: zz\r\nX-First: aa\r\nAccept-Encoding: gzip\r\nUser-Agent: curl/8.0\r\n\r\n"},
 		{"bare lf", "POST /p HTTP/1.1\nHost: ORIGIN\nContent-Length: 5\nX: y\n\nhello"},
@@ -196,8 +208,13 @@ func TestRawHTTPRequestsAsIs(t *testing.T) {
 	}
 	for _, tc := range requests {
 		t.Run(tc.name, func(t *testing.T) {
-			o, toOrigin, toClient := roundtrip(t, tc.request, response)
-			if want := strings.ReplaceAll(tc.request, "ORIGIN", o); toOrigin != want {
+			sent := tc.request
+			if s, ok := sentAs[tc.name]; ok {
+				sent = s
+			}
+			_, addr := rawProxy(t)
+			o, toOrigin, toClient := wireSent(t, addr, tc.request, sent, response)
+			if want := strings.ReplaceAll(sent, "ORIGIN", o); toOrigin != want {
 				t.Errorf("the origin received\n got %q\nwant %q", toOrigin, want)
 			}
 			if toClient != response {

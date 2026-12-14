@@ -109,10 +109,21 @@ type Proxy struct {
 	// messages; what they change is written in place of the original, and a
 	// body they read and put back is sent with its original bytes.
 	//
+	// The one line that is not written as it came is the request line of a
+	// request a client wrote in absolute-form, as clients do to a proxy: an
+	// origin server gets it in origin-form, with only what follows the
+	// authority, as a client writes it to an origin server. A request that
+	// goes through an upstream proxy keeps its absolute form.
+	//
 	// A request or response whose framing cannot be told apart is followed by
 	// whatever comes next on the connection, passed on untouched; the
 	// connection is not parsed again after that. Requests that arrive over
 	// HTTP/2 are not covered, they are decoded before they get here.
+	//
+	// Requests are forwarded as soon as they are complete, without waiting
+	// for the response to the one before. Modifiers must be safe for
+	// concurrent use: on one client connection, a request modifier can run
+	// while a response modifier of the connection is still running.
 	//
 	// The RoundTripper is not used, except for its TLS and proxy settings.
 	// See SetRawDialContext.

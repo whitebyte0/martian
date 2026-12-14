@@ -465,8 +465,10 @@ const (
 // RawRequestHead returns the head of a request as the proxy received it, when
 // the proxy has RawHTTP set: its start line and header fields with the bytes,
 // order and spelling they had on the wire. A modifier can record the request
-// the way it was sent with it: rawhttp.SnapshotRequest and
-// rawhttp.ResolveRequest give the bytes it is forwarded with.
+// the way it is sent with it: rawhttp.SnapshotRequest, then
+// rawhttp.ResolveRequestOriginForm for a request that goes to an origin
+// server or rawhttp.ResolveRequest for one that goes through a proxy, give
+// the bytes it is forwarded with.
 func RawRequestHead(req *http.Request) (*rawhttp.Head, bool) {
 	ctx := NewContext(req)
 	if ctx == nil {
@@ -642,7 +644,7 @@ func (s *rawSession) request(h *rawhttp.Head, rl rawhttp.RequestLine, bodyDeadli
 	}
 	ex.target = target
 
-	out, err := rawhttp.ResolveRequest(h, ex.base, req)
+	out, err := resolveFor(target)(h, ex.base, req)
 	if err != nil {
 		return s.failRequest(ex, nil, err)
 	}
@@ -1021,14 +1023,26 @@ func (s *rawSession) skipRoundTrip(ex *rawExchange) error {
 
 // unsentHead is the head ex would be written with, or nil when there is none.
 func (s *rawSession) unsentHead(ex *rawExchange) []byte {
-	if _, err := s.target(ex.req); err != nil {
+	target, err := s.target(ex.req)
+	if err != nil {
 		return nil
 	}
-	out, err := rawhttp.ResolveRequest(ex.head, ex.base, ex.req)
+	out, err := resolveFor(target)(ex.head, ex.base, ex.req)
 	if err != nil {
 		return nil
 	}
 	return out
+}
+
+// resolveFor returns the func that makes the head of a request, as it was
+// received, into the bytes to write for it to t. An origin server gets the
+// request line in origin-form, as a client writes it to one; a proxy the
+// request goes through gets it in absolute-form.
+func resolveFor(t rawTarget) func(*rawhttp.Head, *rawhttp.RequestView, *http.Request) ([]byte, error) {
+	if t.absForm {
+		return rawhttp.ResolveRequest
+	}
+	return rawhttp.ResolveRequestOriginForm
 }
 
 // unsentTap tells the tap of a request that is not sent, with the bytes it

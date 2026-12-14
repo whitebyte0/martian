@@ -293,3 +293,40 @@ func TestRawHTTPResponsesUntilClose(t *testing.T) {
 		})
 	}
 }
+
+// A response the origin cuts off is passed on as far as it came, and the
+// client's connection ends with it: a client waiting for the rest of the
+// body would otherwise wait for good.
+func TestRawHTTPCutResponseEndsTheConnection(t *testing.T) {
+	const request = "GET / HTTP/1.1\r\nHost: ORIGIN\r\n\r\n"
+	responses := []struct{ name, response string }{
+		{"a length that is not reached", "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nHel"},
+		{"chunks that are cut short", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHel"},
+		{"a chunk without its end", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello"},
+		{"a trailer that is cut short", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n0\r\nX-A: 1"},
+		{"a broken chunk size", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\nzz\r\nrest"},
+	}
+	for _, tc := range responses {
+		t.Run(tc.name, func(t *testing.T) {
+			got := make(chan []byte, 1)
+			var o string
+			o = origin(t, func(conn net.Conn) {
+				b := make([]byte, len(strings.ReplaceAll(request, "ORIGIN", o)))
+				io.ReadFull(conn, b)
+				got <- b
+				io.WriteString(conn, tc.response)
+			})
+
+			_, addr := rawProxy(t)
+			conn := dialProxy(t, addr)
+			write(t, conn, strings.ReplaceAll(request, "ORIGIN", o))
+			if r := waitBytes(t, got); r != strings.ReplaceAll(request, "ORIGIN", o) {
+				t.Errorf("the origin received %q", r)
+			}
+			all, err := io.ReadAll(conn)
+			if err != nil || string(all) != tc.response {
+				t.Errorf("the client received %q, %v; want %q and EOF", all, err, tc.response)
+			}
+		})
+	}
+}

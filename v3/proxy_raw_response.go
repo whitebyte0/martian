@@ -183,6 +183,13 @@ func (p *Proxy) rawServeUpstream(s *rawSession, up *rawUpstream) *rawUpstream {
 			s.relayFrom(up, nil)
 			s.endSession()
 			return nil
+		case newBody == nil && body != nil && framingErr(body.Err()):
+			// The framing of the response broke off, and what the origin sent
+			// after it was passed on until its connection ended. The client's
+			// connection cannot go on from there: it ends too, which is how
+			// the client sees that the response was cut off.
+			s.endSession()
+			return nil
 		case closeAfter || frame.Kind == rawhttp.FramingUntilClose ||
 			newBody != nil && frame.Kind == rawhttp.FramingUnknown:
 			s.endSession()

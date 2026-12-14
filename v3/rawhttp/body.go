@@ -64,6 +64,7 @@ type Body struct {
 	framed  int64 // nraw at the end of the last whole chunk of the body
 	eof     bool
 	err     error
+	cut     bool // the connection ended, or broke off, before the body was whole
 }
 
 // maxPresized is the greatest declared length of a body that its length is
@@ -132,19 +133,29 @@ func (b *Body) readPlain(p []byte) (int, error) {
 	case err == io.EOF:
 		b.eof = true
 		if b.frame.Kind == FramingLength && b.n > 0 {
-			b.err = io.ErrUnexpectedEOF
+			// The connection closed with bytes of the body missing.
+			b.err, b.cut = io.ErrUnexpectedEOF, true
 			return n, b.err
 		}
 	case err != nil && b.frame.Kind == FramingUntilClose && !timedOut(err):
 		// An origin that closes with data it did not read has its connection
 		// broken off rather than closed. The body it sent is none the less
-		// all there.
-		b.eof = true
+		// all there as far as can be told: only the connection says it may
+		// not be, which is what Truncated reports.
+		b.eof, b.cut = true, true
 		err = io.EOF
 	case err != nil:
-		b.err = err
+		b.err, b.cut = err, cutOff(err)
 	}
 	return n, err
+}
+
+// cutOff reports whether err says that the connection a body was read from
+// ended, or broke off, before the body was whole. A broken chunked coding is
+// the sender's doing, and a deadline is the reader's: neither cuts a body
+// off.
+func cutOff(err error) bool {
+	return !errors.Is(err, ErrMalformedChunk) && !timedOut(err)
 }
 
 // timedOut reports whether err says that a deadline passed, which ends
@@ -221,7 +232,7 @@ func (b *Body) readChunked(p []byte) (int, error) {
 }
 
 func (b *Body) fail(err error) (int, error) {
-	b.err = err
+	b.err, b.cut = err, cutOff(err)
 	return 0, err
 }
 
@@ -330,6 +341,14 @@ func (b *Body) Err() error { return b.err }
 // body when it ended well. The bytes in between are what was read of the chunk
 // the body broke off in.
 func (b *Body) Framed() (read, framed int64) { return b.nraw, b.framed }
+
+// Truncated reports whether the body was cut off: the connection it was read
+// from ended, or broke off, before the body was whole. A body that ends with
+// the connection can only tell that the connection broke off rather than
+// being closed, not whether bytes of it are missing. A chunked coding that is
+// malformed is not a body cut off, and neither is a read that stopped at a
+// deadline.
+func (b *Body) Truncated() bool { return b.cut }
 
 // Trailer returns the trailer fields read after a chunked body.
 func (b *Body) Trailer() http.Header { return b.trailer }

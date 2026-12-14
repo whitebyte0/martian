@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -73,6 +74,48 @@ func TestBodyUntilTheConnectionEnds(t *testing.T) {
 			}
 			if raw := b.TakeRaw(); string(raw) != tc.data {
 				t.Errorf("the raw bytes are %q, want %q", raw, tc.data)
+			}
+		})
+	}
+}
+
+// Truncated tells whether the connection ended, or broke off, before the body
+// was whole. A chunked coding that is malformed is the sender's doing, and a
+// deadline the reader's: neither cuts a body off.
+func TestBodyTruncated(t *testing.T) {
+	broken := errors.New("connection reset by peer")
+	deadline := &net.OpError{Op: "read", Err: os.ErrDeadlineExceeded}
+	cases := []struct {
+		name      string
+		data      string
+		frame     Frame
+		err       error // what the connection says after the data; nil when it closed
+		truncated bool
+	}{
+		{"a whole body with a length", "Hello", Frame{Kind: FramingLength, Length: 5}, nil, false},
+		{"a length that is not reached", "Hel", Frame{Kind: FramingLength, Length: 5}, nil, true},
+		{"a length that the connection breaks off in", "Hel", Frame{Kind: FramingLength, Length: 5}, broken, true},
+		{"a body with a length that is stopped at a deadline", "Hel", Frame{Kind: FramingLength, Length: 5}, deadline, false},
+		{"a whole chunked body", "5\r\nHello\r\n0\r\n\r\n", Frame{Kind: FramingChunked}, nil, false},
+		{"chunks that are cut short", "5\r\nHel", Frame{Kind: FramingChunked}, nil, true},
+		{"a chunk without its end", "5\r\nHello", Frame{Kind: FramingChunked}, nil, true},
+		{"a trailer that is cut short", "5\r\nHello\r\n0\r\nX-A: 1", Frame{Kind: FramingChunked}, nil, true},
+		{"a broken chunk size", "5\r\nHello\r\nzz\r\nrest", Frame{Kind: FramingChunked}, nil, false},
+		{"chunks that the connection breaks off in", "5\r\nHel", Frame{Kind: FramingChunked}, broken, true},
+		{"read until the connection closes", "Hello", Frame{Kind: FramingUntilClose}, nil, false},
+		{"read until the connection is broken off", "Hello", Frame{Kind: FramingUntilClose}, broken, true},
+		{"read until a deadline", "Hello", Frame{Kind: FramingUntilClose}, deadline, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var r io.Reader = strings.NewReader(tc.data)
+			if tc.err != nil {
+				r = &thenErr{data: []byte(tc.data), err: tc.err}
+			}
+			b := NewBody(bufio.NewReader(r), tc.frame)
+			io.ReadAll(b)
+			if b.Truncated() != tc.truncated {
+				t.Errorf("Truncated() is %v after the body stopped with %v, want %v", b.Truncated(), b.Err(), tc.truncated)
 			}
 		})
 	}

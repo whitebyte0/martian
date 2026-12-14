@@ -60,8 +60,6 @@ type Body struct {
 	csize   uint64 // bytes left of the current chunk
 	trailer http.Header
 	nread   int64 // content bytes returned by Read
-	nraw    int64 // raw bytes read, framing included
-	framed  int64 // nraw at the end of the last whole chunk of the body
 	eof     bool
 	err     error
 }
@@ -123,8 +121,6 @@ func (b *Body) readPlain(p []byte) (int, error) {
 			b.raw.Grow(max(int(b.frame.Length)-b.raw.Len(), 0))
 		}
 		b.raw.Write(p[:n])
-		b.nraw += int64(n)
-		b.framed = b.nraw
 		b.n -= int64(n)
 		b.nread += int64(n)
 	}
@@ -178,7 +174,6 @@ func (b *Body) readChunked(p []byte) (int, error) {
 			n, err := b.br.Read(p)
 			if n > 0 {
 				b.raw.Write(p[:n])
-				b.nraw += int64(n)
 				b.csize -= uint64(n)
 				b.nread += int64(n)
 			}
@@ -196,8 +191,6 @@ func (b *Body) readChunked(p []byte) (int, error) {
 			if err := b.skipChunkEnd(); err != nil {
 				return b.fail(err)
 			}
-			// The chunk is whole: its bytes belong to the body as it was.
-			b.framed = b.nraw
 			b.state = stChunkSize
 		case stTrailer:
 			line, err := b.readLine()
@@ -206,7 +199,6 @@ func (b *Body) readChunked(p []byte) (int, error) {
 			}
 			if len(line) == 0 {
 				b.eof = true
-				b.framed = b.nraw
 				return 0, io.EOF
 			}
 			if name, value, ok := parseField(line); ok {
@@ -237,7 +229,6 @@ func (b *Body) readLine() ([]byte, error) {
 	for {
 		frag, err := b.br.ReadSlice('\n')
 		b.raw.Write(frag)
-		b.nraw += int64(len(frag))
 		switch {
 		case err == bufio.ErrBufferFull:
 			if b.raw.Len()-start > maxChunkLine {
@@ -263,7 +254,6 @@ func (b *Body) skipChunkEnd() error {
 		return unexpectedEOF(err)
 	}
 	b.raw.WriteByte(c)
-	b.nraw++
 	if c == '\n' {
 		return nil
 	}
@@ -275,7 +265,6 @@ func (b *Body) skipChunkEnd() error {
 		return unexpectedEOF(err)
 	}
 	b.raw.WriteByte(c)
-	b.nraw++
 	if c != '\n' {
 		return ErrMalformedChunk
 	}
@@ -324,15 +313,6 @@ func (b *Body) Done() bool { return b.eof && b.err == nil }
 
 // Err returns the error that stopped the body, if any.
 func (b *Body) Err() error { return b.err }
-
-// Nread returns the number of content bytes returned by Read so far.
-func (b *Body) Nread() int64 { return b.nread }
-
-// Framed reports how many raw bytes were read from the body, framing included,
-// and how many of them belong to whole units of it: whole chunks, or the whole
-// body when it ended well. The bytes in between are what was read of the chunk
-// the body broke off in.
-func (b *Body) Framed() (read, framed int64) { return b.nraw, b.framed }
 
 // Trailer returns the trailer fields read after a chunked body.
 func (b *Body) Trailer() http.Header { return b.trailer }

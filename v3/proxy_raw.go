@@ -439,7 +439,7 @@ func (s *rawSession) clientLoop() error {
 		var line, term []byte
 		var err error
 		for {
-			line, term, _, err = readStartLine(conn, br, hdrDeadline, s.grace())
+			line, term, err = readStartLine(conn, br, hdrDeadline, s.grace())
 			if !errors.Is(err, errRawIdle) {
 				break
 			}
@@ -554,7 +554,7 @@ func isRequestLine(line []byte) bool {
 // With a grace, the read deadline is short enough to notice a line that stops
 // halfway; when nothing came in before it expires, errRawIdle is returned and
 // the caller waits again, unless the proxy's own deadline passed.
-func readStartLine(conn net.Conn, br *bufio.Reader, deadline time.Time, grace time.Duration) (line, term []byte, complete bool, err error) {
+func readStartLine(conn net.Conn, br *bufio.Reader, deadline time.Time, grace time.Duration) (line, term []byte, err error) {
 	wait := deadline
 	if grace > 0 {
 		if d := time.Now().Add(rawPollInterval); wait.IsZero() || d.Before(wait) {
@@ -562,26 +562,26 @@ func readStartLine(conn net.Conn, br *bufio.Reader, deadline time.Time, grace ti
 		}
 	}
 	if err = conn.SetReadDeadline(wait); err != nil {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 
 	line, term, err = rawhttp.Line(br)
 	switch {
 	case err == nil:
-		return line, term, true, nil
+		return line, term, nil
 	case len(line) == 0:
 		if isTimeout(err) && (deadline.IsZero() || time.Now().Before(deadline)) {
-			return nil, nil, false, errRawIdle
+			return nil, nil, errRawIdle
 		}
 	case isTimeout(err) && grace > 0:
 		return restOfLine(conn, br, line, time.Now().Add(grace))
 	}
-	return line, nil, false, err
+	return line, nil, err
 }
 
 // restOfLine waits, until limit, for the end of a line of which the first
 // bytes were read.
-func restOfLine(conn net.Conn, br *bufio.Reader, first []byte, limit time.Time) (line, term []byte, complete bool, err error) {
+func restOfLine(conn net.Conn, br *bufio.Reader, first []byte, limit time.Time) (line, term []byte, err error) {
 	line = append([]byte{}, first...)
 	for {
 		until := limit
@@ -589,27 +589,27 @@ func restOfLine(conn net.Conn, br *bufio.Reader, first []byte, limit time.Time) 
 			until = d
 		}
 		if err = conn.SetReadDeadline(until); err != nil {
-			return line, nil, false, err
+			return line, nil, err
 		}
 		var more []byte
 		more, term, err = rawhttp.Line(br)
 		line = append(line, more...)
 		switch {
 		case err == nil:
-			return line, term, true, nil
+			return line, term, nil
 		case isTimeout(err) && time.Now().Before(limit):
 			// Keep waiting for the rest.
 		case isTimeout(err):
-			return line, nil, false, errRawGraceElapsed
+			return line, nil, errRawGraceElapsed
 		default:
-			return line, nil, false, err
+			return line, nil, err
 		}
 	}
 }
 
 func isTimeout(err error) bool {
-	ne, ok := err.(net.Error)
-	return ok && ne.Timeout()
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // connect handles a CONNECT request. Its head was read as raw bytes; they are
@@ -1091,26 +1091,30 @@ func compareSeekable(want []byte, s io.Seeker) (bool, error) {
 
 // skipRoundTrip answers ex without contacting an origin server.
 func (s *rawSession) skipRoundTrip(ex *rawExchange) error {
-	// The request is not sent, and is still one a tap keeps.
-	defer s.unsentTap(ex, s.unsentHead(ex))()
-	res := proxyutil.NewResponse(200, nil, ex.req)
+	return s.answerLocally(ex, proxyutil.NewResponse(200, nil, ex.req), s.unsentHead(ex), false)
+}
+
+// answerLocally answers ex with res, a response that did not come from an
+// origin server, and keeps the connection for a next request unless it cannot
+// be: mustClose tells of a reason why the rest of the request will not be
+// read. The request is not sent, and is still one a tap keeps: it is told with
+// out, the head the request would have been written with.
+func (s *rawSession) answerLocally(ex *rawExchange, res *http.Response, out []byte, mustClose bool) error {
+	defer s.unsentTap(ex, out)()
 	if err := s.p.resmod.ModifyResponse(res); err != nil {
 		log.Errorf("martian: error modifying response: %v", err)
 	}
 	if s.sess.Hijacked() {
 		return errClose
 	}
-	closing := errClose
-	if !ex.req.ProtoAtLeast(1, 1) || ex.closeAfter || res.Close || s.p.Closing() || s.p.CloseAfterReply {
+	if mustClose || !ex.req.ProtoAtLeast(1, 1) || ex.closeAfter || res.Close || s.p.Closing() || s.p.CloseAfterReply {
 		res.Close = true
-	} else {
-		closing = nil
 	}
 	if err := s.writeResponse(res, false); err != nil {
 		return err
 	}
-	if closing != nil {
-		return closing
+	if res.Close {
+		return errClose
 	}
 	return s.drainOriginal(ex)
 }
@@ -1154,28 +1158,11 @@ func (s *rawSession) unsentTap(ex *rawExchange, out []byte) func() {
 // request would have been written with, when there is one.
 func (s *rawSession) failRequest(ex *rawExchange, out []byte, err error) error {
 	log.Errorf("martian: failed to round trip: %v", err)
-	// The request is not sent, and is still one a tap keeps.
-	defer s.unsentTap(ex, out)()
 	res := s.p.errorResponse(ex.req, err)
 	s.p.warning(res.Header, err)
-	if rerr := s.p.resmod.ModifyResponse(res); rerr != nil {
-		log.Errorf("martian: error modifying response: %v", rerr)
-	}
-	if s.sess.Hijacked() {
-		return errClose
-	}
 	// A client that waits for 100 Continue before it sends the body would
 	// never send it: the connection cannot be kept for a next request.
-	if expectsContinue(ex.head) || !ex.req.ProtoAtLeast(1, 1) || ex.closeAfter || res.Close || s.p.Closing() {
-		res.Close = true
-	}
-	if werr := s.writeResponse(res, false); werr != nil {
-		return werr
-	}
-	if res.Close {
-		return errClose
-	}
-	return s.drainOriginal(ex)
+	return s.answerLocally(ex, res, out, expectsContinue(ex.head))
 }
 
 // drainOriginal reads the rest of the original request body, which was not
@@ -1233,11 +1220,7 @@ func (s *rawSession) target(req *http.Request) (rawTarget, error) {
 	}
 	hostname, port := splitHostPort(host)
 	if port == "" {
-		if req.URL.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
+		port = defaultPort(req.URL.Scheme)
 	}
 	t := rawTarget{scheme: req.URL.Scheme, addr: net.JoinHostPort(hostname, port)}
 
@@ -1269,6 +1252,14 @@ func splitHostPort(host string) (hostname, port string) {
 		return host, ""
 	}
 	return hostname, port
+}
+
+// defaultPort returns the port a request for scheme goes to when none is named.
+func defaultPort(scheme string) string {
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 // acquire returns a connection to the target of ex. A session keeps one
@@ -1355,11 +1346,11 @@ func (s *rawSession) pipeHead(line, term []byte) (handled bool, err error) {
 		return true, errRawNotARequest
 	}
 	scheme := "http"
-	if port == "" {
-		port = "80"
-	}
 	if s.tls != nil {
-		scheme, port = "https", "443"
+		scheme = "https"
+	}
+	if port == "" {
+		port = defaultPort(scheme)
 	}
 	t := rawTarget{scheme: scheme, addr: net.JoinHostPort(hostname, port), key: "raw " + host}
 	if s.p.proxyURL != nil {
@@ -1518,11 +1509,7 @@ func (p *Proxy) rawConnectVia(ctx context.Context, t rawTarget) (net.Conn, error
 func canonicalAddr(u *url.URL) string {
 	port := u.Port()
 	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
+		port = defaultPort(u.Scheme)
 	}
 	return net.JoinHostPort(u.Hostname(), port)
 }

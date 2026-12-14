@@ -476,14 +476,7 @@ func TestRawHTTPMITM(t *testing.T) {
 	if *withHandler {
 		t.Skip("skipping in handler mode")
 	}
-	ca, priv, err := mitm.NewAuthority("martian.proxy", "Martian Authority", time.Hour)
-	if err != nil {
-		t.Fatalf("mitm.NewAuthority(): %v", err)
-	}
-	mc, err := mitm.NewConfig(ca, priv)
-	if err != nil {
-		t.Fatalf("mitm.NewConfig(): %v", err)
-	}
+	mc, ca := mitmAuthority(t)
 	originCA, originPriv, err := mitm.NewAuthority("localhost", "Origin", time.Hour)
 	if err != nil {
 		t.Fatalf("mitm.NewAuthority(): %v", err)
@@ -508,18 +501,7 @@ func TestRawHTTPMITM(t *testing.T) {
 	roots.AddCert(originCA)
 	p.SetRoundTripper(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}})
 
-	conn := dialProxy(t, addr)
-	write(t, conn, "CONNECT localhost:"+port+" HTTP/1.1\r\nHost: localhost:"+port+"\r\n\r\n")
-	if head := readHead(t, conn); !strings.HasPrefix(head, "HTTP/1.1 200") {
-		t.Fatalf("the client received %q", head)
-	}
-
-	clientRoots := x509.NewCertPool()
-	clientRoots.AddCert(ca)
-	tlsconn := tls.Client(conn, &tls.Config{ServerName: "localhost", RootCAs: clientRoots})
-	if err := tlsconn.Handshake(); err != nil {
-		t.Fatalf("tls handshake: %v", err)
-	}
+	tlsconn := throughMITM(t, dialProxy(t, addr), "localhost:"+port, ca)
 	write(t, tlsconn, request)
 	if r := waitBytes(t, got); r != request {
 		t.Errorf("the origin received\n got %q\nwant %q", r, request)
@@ -532,6 +514,79 @@ func TestRawHTTPMITM(t *testing.T) {
 	write(t, tlsconn, request)
 	waitBytes(t, got)
 	readFull(t, tlsconn, len(response))
+}
+
+// mitmAuthority returns what a proxy needs to answer CONNECT with a connection
+// of its own, and the certificate a client trusts for that.
+func mitmAuthority(t *testing.T) (cfg *mitm.Config, ca *x509.Certificate) {
+	t.Helper()
+	ca, priv, err := mitm.NewAuthority("martian.proxy", "Martian Authority", time.Hour)
+	if err != nil {
+		t.Fatalf("mitm.NewAuthority(): %v", err)
+	}
+	cfg, err = mitm.NewConfig(ca, priv)
+	if err != nil {
+		t.Fatalf("mitm.NewConfig(): %v", err)
+	}
+	return cfg, ca
+}
+
+// throughMITM asks for a connection to addr on conn, the proxy's side of a
+// client connection, and returns conn as a TLS connection with the proxy.
+func throughMITM(t *testing.T, conn net.Conn, addr string, ca *x509.Certificate) *tls.Conn {
+	t.Helper()
+	write(t, conn, "CONNECT "+addr+" HTTP/1.1\r\nHost: "+addr+"\r\n\r\n")
+	if head := readHead(t, conn); !strings.HasPrefix(head, "HTTP/1.1 200") {
+		t.Fatalf("the client received %q", head)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	tlsconn := tls.Client(conn, &tls.Config{ServerName: "localhost", RootCAs: roots})
+	if err := tlsconn.Handshake(); err != nil {
+		t.Fatalf("tls handshake: %v", err)
+	}
+	return tlsconn
+}
+
+// Inside a MITM'd connection a request whose first line is not a request line
+// is passed on with its head as it was, to the port the head names.
+func TestRawHTTPMITMMalformedRequestLine(t *testing.T) {
+	if *withHandler {
+		t.Skip("skipping in handler mode")
+	}
+	mc, ca := mitmAuthority(t)
+	originCA, originPriv, err := mitm.NewAuthority("localhost", "Origin", time.Hour)
+	if err != nil {
+		t.Fatalf("mitm.NewAuthority(): %v", err)
+	}
+	originCfg, err := mitm.NewConfig(originCA, originPriv)
+	if err != nil {
+		t.Fatalf("mitm.NewConfig(): %v", err)
+	}
+
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	got := make(chan []byte, 1)
+	var o, request string
+	var handle func(net.Conn)
+	o = tlsOrigin(t, originCfg, func(c net.Conn) { handle(c) })
+	_, port, _ := net.SplitHostPort(o)
+	request = "GET  / HTTP/1.1\r\nHost: localhost:" + port + "\r\nX-A: 1\r\n\r\n"
+	handle = canned(t, len(request), response, got)
+
+	p, addr := rawProxy(t)
+	p.SetMITM(mc)
+	roots := x509.NewCertPool()
+	roots.AddCert(originCA)
+	p.SetRoundTripper(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}})
+
+	tlsconn := throughMITM(t, dialProxy(t, addr), "localhost:"+port, ca)
+	write(t, tlsconn, request)
+	if r := waitBytes(t, got); r != request {
+		t.Errorf("the origin received\n got %q\nwant %q", r, request)
+	}
+	if r := readFull(t, tlsconn, len(response)); r != response {
+		t.Errorf("the client received\n got %q\nwant %q", r, response)
+	}
 }
 
 type countingBody struct {

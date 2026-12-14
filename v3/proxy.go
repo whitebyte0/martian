@@ -103,8 +103,44 @@ type Proxy struct {
 	// CloseAfterReply closes the connection after the response has been sent.
 	CloseAfterReply bool
 
+	// RawHTTP forwards HTTP/1.x requests and responses as they were sent:
+	// header order, case, spacing, line endings and framing are kept, and
+	// nothing is added, removed or rejected. Modifiers still get parsed
+	// messages; what they change is written in place of the original, and a
+	// body they read and put back is sent with its original bytes.
+	//
+	// A request or response whose framing cannot be told apart is followed by
+	// whatever comes next on the connection, passed on untouched; the
+	// connection is not parsed again after that. Requests that arrive over
+	// HTTP/2 are not covered, they are decoded before they get here.
+	//
+	// The RoundTripper is not used, except for its TLS and proxy settings.
+	// See SetRawDialContext.
+	RawHTTP bool
+
+	// RawGracePeriod is how long the proxy waits, on a connection that
+	// already carries a request, for the rest of a request line of which a
+	// client sent only part, before it passes the bytes on untouched. It
+	// defaults to 500ms. At the start of a connection there is no such limit.
+	RawGracePeriod time.Duration
+
+	// RawCloseDelay bounds how long the proxy keeps sending responses that
+	// are still on their way after the client went away, or that are pending
+	// on a connection to another origin. It defaults to 30s.
+	RawCloseDelay time.Duration
+
+	// RawTap is told of every request the proxy forwards while RawHTTP is
+	// set, with the bytes it is sent with. See RawTapFunc.
+	RawTap RawTapFunc
+
+	// RawTapLimit is how much of a request is kept for RawTap. A request
+	// larger than this is reported with only its first RawTapLimit bytes and
+	// complete set to false. It defaults to 32 MiB.
+	RawTapLimit int64
+
 	roundTripper http.RoundTripper
 	dial         func(context.Context, string, string) (net.Conn, error)
+	rawDial      RawDialFunc
 	mitm         *mitm.Config
 	proxyURL     func(*http.Request) (*url.URL, error)
 	conns        sync.WaitGroup
@@ -184,6 +220,40 @@ func (p *Proxy) SetDialContext(dial func(context.Context, string, string) (net.C
 		tr.DialContext = p.dial
 	}
 }
+
+// SetRawDialContext sets the dial func the proxy uses to reach an origin server
+// when RawHTTP is set. scheme is "http" or "https", and the connection must
+// speak plain HTTP/1.1 on return: for "https" the dial func makes the TLS
+// connection itself, and it should not negotiate HTTP/2. Without it the proxy
+// dials directly, or through its upstream proxy.
+func (p *Proxy) SetRawDialContext(dial RawDialFunc) {
+	p.rawDial = dial
+}
+
+// RawTapFunc is told of every request a proxy with RawHTTP set forwards, with
+// the bytes it is written to the origin server with: its head and its body
+// exactly as they are sent, the changes of the modifiers included.
+//
+// A request is reported as soon as all of its bytes are there: before any of
+// them is written when the whole request is, and after the last of them was
+// written when its body was still coming in. A tap that keeps the bytes has
+// them on record before the origin can answer, unless the origin answers
+// while the body is still being sent.
+//
+// A request the proxy could not send, or answered itself, is reported with the
+// bytes it would have been written with. One whose head cannot be made is not
+// reported.
+//
+// When the framing of the body of a request is broken, the rest of the client
+// connection is passed on untouched. The request is reported when its framing
+// broke, and again with the rest once the relay ends.
+//
+// The tap is called in the goroutine of the client connection, so it must not
+// block for long. A request that was sent again because the origin had closed
+// the connection is reported once.
+//
+// wire is only valid during the call; a tap that keeps it must copy it.
+type RawTapFunc func(req *http.Request, wire []byte, complete bool)
 
 // Close sets the proxy to the closing state so it stops receiving new connections,
 // finishes processing any inflight requests, and closes existing connections without
@@ -601,6 +671,10 @@ func (p *Proxy) handle(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error
 
 	session := ctx.Session()
 	ctx = withSession(session)
+
+	if p.RawHTTP {
+		return p.handleRaw(ctx, conn, brw)
+	}
 
 	req, err := p.readRequest(ctx, conn, brw)
 	if err != nil {

@@ -41,6 +41,10 @@ type rawUpstream struct {
 	tls    *tls.Conn
 	queue  []*rawExchange
 	closed bool
+	sent   int // requests that were queued for the connection
+	// reading is set while the goroutine of the connection may read br: until
+	// then nobody else does, and the client side may look at the connection.
+	reading bool
 	// finished is set once the loop of the connection ended it.
 	finished bool
 	done     chan struct{} // closed when the connection is done
@@ -203,15 +207,18 @@ func (p *Proxy) rawServeUpstream(s *rawSession, up *rawUpstream) *rawUpstream {
 func (s *rawSession) awaitExchange(up *rawUpstream) (ex *rawExchange, relay bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	up.reading = false
 	for {
 		switch {
 		case s.abort:
 			return nil, false
 		case len(up.queue) > 0:
+			up.reading = true
 			return up.queue[0], false
 		case up.closed:
 			return nil, false
 		case s.pipe:
+			up.reading = true
 			return nil, true
 		case s.closing:
 			return nil, false

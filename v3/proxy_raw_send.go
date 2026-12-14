@@ -187,6 +187,9 @@ func (r decodedRest) Read(p []byte) (int, error) {
 // writes its body. sent is false when the request could not be delivered and
 // the client got an error response instead.
 func (s *rawSession) send(up *rawUpstream, ex *rawExchange, out []byte) (sent bool, err error) {
+	// What the origin sent before this request was written to the connection
+	// is not its response.
+	NewContext(ex.req).Set(rawStaleResponseKey, s.responseWaiting(up))
 	if up.target.absForm {
 		out = absoluteForm(out, ex.req, up.target)
 	}
@@ -243,6 +246,7 @@ func (s *rawSession) enqueue(up *rawUpstream, ex *rawExchange) error {
 		return ErrUpstreamClosed
 	}
 	up.queue = append(up.queue, ex)
+	up.sent++
 	s.mu.Unlock()
 	s.cond.Broadcast()
 	return nil

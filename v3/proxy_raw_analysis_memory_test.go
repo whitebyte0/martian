@@ -345,7 +345,8 @@ func TestRawAnalysisMemoryOfIdleSessions(t *testing.T) {
 // What one request costs: a 64 KiB upload on a connection that stays open.
 // read tells that a modifier reads the body and puts it back; raw that the
 // proxy forwards bytes as they were sent, as it does without RawHTTP not.
-func benchmarkExchange(b *testing.B, raw, read bool) {
+// staleCheck is the proxy's RawStaleCheck.
+func benchmarkExchange(b *testing.B, raw, read bool, staleCheck time.Duration) {
 	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 	const body = 64 << 10
 
@@ -387,6 +388,7 @@ func benchmarkExchange(b *testing.B, raw, read bool) {
 	}
 	p := NewProxy()
 	p.RawHTTP = raw
+	p.RawStaleCheck = staleCheck
 	p.RawCloseDelay = 200 * time.Millisecond
 	if read {
 		tm := martiantest.NewModifier()
@@ -420,13 +422,19 @@ func benchmarkExchange(b *testing.B, raw, read bool) {
 }
 
 // A 64 KiB upload on a connection that stays open, as it is read.
-func BenchmarkRawExchange(b *testing.B) { benchmarkExchange(b, true, false) }
+func BenchmarkRawExchange(b *testing.B) { benchmarkExchange(b, true, false, 0) }
 
 // The same, with a modifier that reads the body and puts it back.
-func BenchmarkRawExchangeBodyRead(b *testing.B) { benchmarkExchange(b, true, true) }
+func BenchmarkRawExchangeBodyRead(b *testing.B) { benchmarkExchange(b, true, true, 0) }
 
 // The same without RawHTTP, for comparison.
-func BenchmarkLegacyExchange(b *testing.B) { benchmarkExchange(b, false, false) }
+func BenchmarkLegacyExchange(b *testing.B) { benchmarkExchange(b, false, false, 0) }
+
+// The first, with the look for a stale response on, as snake-xx has it: what
+// the look costs on a connection that is used again.
+func BenchmarkRawExchangeStaleCheck(b *testing.B) {
+	benchmarkExchange(b, true, false, 250*time.Microsecond)
+}
 
 // The head of a request as the engine makes it into a message and back into
 // bytes, with nothing changed.

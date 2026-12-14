@@ -234,8 +234,9 @@ func (s *rawSession) clientLoop() error {
 
 // Keys of the heads of a message in its martian Context. See RawRequestHead.
 const (
-	rawRequestHeadKey  = "martian.rawRequestHead"
-	rawResponseHeadKey = "martian.rawResponseHead"
+	rawRequestHeadKey   = "martian.rawRequestHead"
+	rawResponseHeadKey  = "martian.rawResponseHead"
+	rawStaleResponseKey = "martian.rawStaleResponse"
 )
 
 // RawRequestHead returns the head of a request as the proxy received it, when
@@ -268,6 +269,30 @@ func RawResponseHead(res *http.Response) (*rawhttp.Head, bool) {
 	head, _ := ctx.Get(rawResponseHeadKey)
 	h, ok := head.(*rawhttp.Head)
 	return h, ok
+}
+
+// RawResponseStale reports whether, in raw mode, something the origin server
+// sent was already waiting on the connection when the request of res was
+// written to it: the response was not made for that request, but for an
+// earlier one. That is what the response to a request smuggled past the proxy
+// looks like, and a response the proxy did not read with the request it
+// belonged to. The proxy would otherwise hand it to the next request as that
+// request's response.
+//
+// A connection is only looked at when it served a request before and nothing
+// is being read from it, so a request sent behind another on the same
+// connection, before that one's response came, is not told apart. The look
+// is made only when Proxy.RawStaleCheck is set.
+func RawResponseStale(res *http.Response) bool {
+	if res.Request == nil {
+		return false
+	}
+	ctx := NewContext(res.Request)
+	if ctx == nil {
+		return false
+	}
+	stale, _ := ctx.Get(rawStaleResponseKey)
+	return stale == true
 }
 
 // isRequestLine reports whether line looks like the first line of a request.

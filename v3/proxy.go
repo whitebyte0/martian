@@ -149,6 +149,17 @@ type Proxy struct {
 	// complete set to false. It defaults to 32 MiB.
 	RawTapLimit int64
 
+	// RawStaleCheck is how long the proxy waits, before it writes a request
+	// to a connection to an origin server that served one before, to see
+	// whether a response is already waiting there: one the origin sent for an
+	// earlier request, as the response to a request smuggled past the proxy
+	// is. Such a response is reported by RawResponseStale.
+	//
+	// Zero turns the check off. A positive value is spent on every such
+	// connection that has nothing waiting, and no less than the timer's
+	// resolution allows: 250µs is about half a millisecond on Windows.
+	RawStaleCheck time.Duration
+
 	roundTripper http.RoundTripper
 	dial         func(context.Context, string, string) (net.Conn, error)
 	rawDial      RawDialFunc

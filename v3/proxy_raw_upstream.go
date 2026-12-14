@@ -112,6 +112,31 @@ func (s *rawSession) acquire(ex *rawExchange) (*rawUpstream, error) {
 	return up, nil
 }
 
+// responseWaiting reports whether the origin already sent something on up that
+// the proxy has not read: a response it made for an earlier request, which
+// would go to the next one as that one's. Nothing can be said of a connection
+// that served no request, or while its goroutine reads it. What is buffered is
+// seen at once; for the rest the connection is waited on as long as
+// Proxy.RawStaleCheck says.
+func (s *rawSession) responseWaiting(up *rawUpstream) bool {
+	wait := s.p.RawStaleCheck
+	s.mu.Lock()
+	idle := up.sent > 0 && !up.reading && len(up.queue) == 0
+	s.mu.Unlock()
+	if !idle || wait <= 0 {
+		return false
+	}
+	if up.br.Buffered() > 0 {
+		return true
+	}
+	if err := up.conn.SetReadDeadline(time.Now().Add(wait)); err != nil {
+		return false
+	}
+	defer up.conn.SetReadDeadline(time.Time{})
+	_, err := up.br.Peek(1)
+	return err == nil
+}
+
 // adopt starts the response loop of a new connection, and makes it the
 // connection of the session when the session has none. Every connection has
 // exactly one loop, whatever else is going on in the session.

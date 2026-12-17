@@ -15,12 +15,13 @@
 package martian
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/whitebyte0/martian/v3/log"
@@ -28,9 +29,9 @@ import (
 )
 
 // pipeHead sends the head of a request whose first line is not a request line
-// as it is, to the host its Host field names. Nothing of the connection is
-// parsed after it: the rest is passed on untouched. handled tells that the
-// line was taken, with the error that stopped it if any.
+// as it is, to where that line says the request goes. Nothing of the
+// connection is parsed after it: the rest is passed on untouched. handled
+// tells that the line was taken, with the error that stopped it if any.
 func (s *rawSession) pipeHead(line, term []byte) (handled bool, err error) {
 	s.mu.Lock()
 	up := s.up
@@ -44,14 +45,10 @@ func (s *rawSession) pipeHead(line, term []byte) (handled bool, err error) {
 	if err != nil {
 		return true, err
 	}
-	host := strings.TrimSpace(h.Header().Get("Host"))
+	host, scheme := s.pipeAuthority(line, h)
 	hostname, port := splitHostPort(host)
 	if host == "" || hostname == "" {
 		return true, errRawNotARequest
-	}
-	scheme := "http"
-	if s.tls != nil {
-		scheme = "https"
 	}
 	if port == "" {
 		port = defaultPort(scheme)
@@ -87,6 +84,59 @@ func (s *rawSession) pipeHead(line, term []byte) (handled bool, err error) {
 		return true, err
 	}
 	return true, nil
+}
+
+// pipeAuthority says where a request goes whose first line is not a request
+// line, and by what scheme: to the authority its target names when the line
+// has one, else to the first Host field of its head. The line ended by LF
+// alone, but a server may end it at a bare CR: what follows the CR on the
+// line is read as fields of the head then, before the lines that follow.
+func (s *rawSession) pipeAuthority(line []byte, h *rawhttp.Head) (host, scheme string) {
+	scheme = "http"
+	if s.tls != nil {
+		scheme = "https"
+	}
+	parts := bytes.Split(line, []byte("\r"))
+	if u := targetAuthority(parts[0]); u != nil {
+		host = u.Host
+		if u.Scheme == "https" || u.Scheme == "http" && (s.tls == nil || s.p.AllowHTTP) {
+			scheme = u.Scheme
+		}
+		return host, scheme
+	}
+	if len(parts) > 1 {
+		crlf := []byte("\r\n")
+		var glued bytes.Buffer
+		for _, field := range parts[1:] {
+			glued.Write(field)
+			glued.Write(crlf)
+		}
+		if gh, _ := rawhttp.ReadHead(bufio.NewReader(&glued), parts[0], crlf, rawMaxHead); gh != nil {
+			if host = hostAuthority(gh.Header().Get("Host")); host != "" {
+				return host, scheme
+			}
+		}
+	}
+	return hostAuthority(h.Header().Get("Host")), scheme
+}
+
+// targetAuthority is the authority the target of a request line names, when
+// the target is absolute. The line is one ParseRequestLine rejects: when its
+// words read as method, target and version, the middle one is the target.
+func targetAuthority(line []byte) *url.URL {
+	target := ""
+	if rl, ok := rawhttp.ParseRequestLine(line); ok {
+		target = rl.Target
+	} else if w := bytes.Fields(line); len(w) == 3 {
+		target = string(w[1])
+	} else {
+		return nil
+	}
+	u := parseTarget(target)
+	if u.Scheme == "" || u.Host == "" {
+		return nil
+	}
+	return u
 }
 
 // pipeBytes passes everything the client sends from now on to the origin

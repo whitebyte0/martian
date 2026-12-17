@@ -115,6 +115,13 @@ type Proxy struct {
 	// authority, as a client writes it to an origin server. A request that
 	// goes through an upstream proxy keeps its absolute form.
 	//
+	// A request goes to the authority its target names when it has one, and
+	// to its Host field otherwise. The proxy ends a line by CRLF or by LF
+	// alone, so a request line that ends with a bare CR is not a request line
+	// to it, nor is one it cannot parse. Such a line is passed on untouched,
+	// with what follows it, to the authority it names. A Host field that runs
+	// on past a bare CR names the host that ends there.
+	//
 	// A request or response whose framing cannot be told apart is followed by
 	// whatever comes next on the connection, passed on untouched; the
 	// connection is not parsed again after that. Requests that arrive over

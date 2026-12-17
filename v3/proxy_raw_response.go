@@ -504,10 +504,11 @@ func (s *rawSession) newRequest(h *rawhttp.Head, rl rawhttp.RequestLine, major, 
 		req.ContentLength = frame.Length
 	}
 	// Host is not a header of the request: the authority of an absolute
-	// target comes first, the Host field second.
+	// target comes first, the Host field second. A Host field that runs on
+	// past a bare CR ends there: no host has a CR in it.
 	req.Host = req.URL.Host
 	if req.Host == "" {
-		req.Host = hdr.Get("Host")
+		req.Host = hostAuthority(hdr.Get("Host"))
 	}
 	delete(hdr, "Host")
 	req.Close = messageCloses(hdr, major, minor)

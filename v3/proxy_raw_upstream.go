@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/whitebyte0/martian/v3/nosigpipe"
@@ -75,6 +76,17 @@ func splitHostPort(host string) (hostname, port string) {
 		return host, ""
 	}
 	return hostname, port
+}
+
+// hostAuthority is the host a Host field names. The proxy ends a line by CRLF
+// or by LF alone, but no host has a CR in it: a field that runs on past a bare
+// CR names the host that ends there, as a server that ends lines at a bare CR
+// reads it.
+func hostAuthority(host string) string {
+	if i := strings.IndexAny(host, "\r\n"); i >= 0 {
+		host = host[:i]
+	}
+	return strings.TrimSpace(host)
 }
 
 // defaultPort returns the port a request for scheme goes to when none is named.

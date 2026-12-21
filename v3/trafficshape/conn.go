@@ -187,11 +187,12 @@ func min(x, y int64) int64 {
 }
 
 // CheckExistenceAndValidity checks that the current url regex is present in the map, and that
-// the connection was established before the url shape map was last updated. We do not allow the
-// updated url shape map to traffic shape older connections.
+// the connection was established after the url shape map was last updated. We do not allow the
+// updated url shape map to traffic shape older connections. The clock may not move between the
+// two, so a connection established at the very time of the update is not an older one.
 // Important: Assumes you have acquired the required locks and will release them youself.
 func (c *Conn) CheckExistenceAndValidity(URLRegex string) bool {
-	shapeStillValid := c.Shapes.LastModifiedTime.Before(c.Established)
+	shapeStillValid := !c.Established.Before(c.Shapes.LastModifiedTime)
 	_, p := c.Shapes.M[URLRegex]
 	return p && shapeStillValid
 }

@@ -26,6 +26,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -69,6 +70,27 @@ func parseURL(t *testing.T, u string) *url.URL {
 	return p
 }
 
+// startProxy starts the built proxy with args, and stops it when the test
+// ends. A process on Windows cannot be interrupted: there it is killed.
+func startProxy(t *testing.T, binPath string, args ...string) {
+	t.Helper()
+
+	cmd := exec.Command(binPath, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if runtime.GOOS == "windows" {
+			cmd.Process.Kill()
+		} else {
+			cmd.Process.Signal(os.Interrupt)
+		}
+		cmd.Wait()
+	})
+}
+
 func TestProxyMain(t *testing.T) {
 	tempDir, err := ioutil.TempDir("", t.Name())
 	if err != nil {
@@ -76,8 +98,12 @@ func TestProxyMain(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	// Build proxy binary
+	// Build proxy binary. A file is run on Windows only under a name with an
+	// extension, as go build writes none when told where to write.
 	binPath := filepath.Join(tempDir, "proxy")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
 	cmd := exec.Command("go", "build", "-o", binPath)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -89,14 +115,7 @@ func TestProxyMain(t *testing.T) {
 		// Start proxy
 		proxyPort := getFreePort(t)
 		apiPort := getFreePort(t)
-		cmd := exec.Command(binPath, "-addr="+proxyPort, "-api-addr="+apiPort)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		startProxy(t, binPath, "-addr="+proxyPort, "-api-addr="+apiPort)
 
 		proxyURL := "http://localhost" + proxyPort
 		apiURL := "http://localhost" + apiPort
@@ -182,14 +201,7 @@ func TestProxyMain(t *testing.T) {
 		// Start proxy
 		proxyPort := getFreePort(t)
 		apiPort := getFreePort(t)
-		cmd := exec.Command(binPath, "-addr="+proxyPort, "-api-addr="+apiPort, "-generate-ca-cert", "-skip-tls-verify")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		startProxy(t, binPath, "-addr="+proxyPort, "-api-addr="+apiPort, "-generate-ca-cert", "-skip-tls-verify")
 
 		proxyURL := "http://localhost" + proxyPort
 		apiURL := "http://localhost" + apiPort
@@ -261,14 +273,7 @@ func TestProxyMain(t *testing.T) {
 		// Start upstream proxy
 		usProxyPort := getFreePort(t)
 		usAPIPort := getFreePort(t)
-		cmd := exec.Command(binPath, "-addr="+usProxyPort, "-api-addr="+usAPIPort)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		startProxy(t, binPath, "-addr="+usProxyPort, "-api-addr="+usAPIPort)
 
 		usProxyURL := "http://localhost" + usProxyPort
 		usAPIURL := "http://localhost" + usAPIPort
@@ -308,14 +313,7 @@ func TestProxyMain(t *testing.T) {
 		// Start main proxy
 		proxyPort := getFreePort(t)
 		apiPort := getFreePort(t)
-		cmd = exec.Command(binPath, "-addr="+proxyPort, "-api-addr="+apiPort, "-upstream-proxy-url="+usProxyURL)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		defer cmd.Wait()
-		defer cmd.Process.Signal(os.Interrupt)
+		startProxy(t, binPath, "-addr="+proxyPort, "-api-addr="+apiPort, "-upstream-proxy-url="+usProxyURL)
 
 		proxyURL := "http://localhost" + proxyPort
 		apiURL := "http://localhost" + apiPort

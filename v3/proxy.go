@@ -115,12 +115,21 @@ type Proxy struct {
 	// authority, as a client writes it to an origin server. A request that
 	// goes through an upstream proxy keeps its absolute form.
 	//
-	// A request goes to the authority its target names when it has one, and
-	// to its Host field otherwise. The proxy ends a line by CRLF or by LF
-	// alone, so a request line that ends with a bare CR is not a request line
-	// to it, nor is one it cannot parse. Such a line is passed on untouched,
-	// with what follows it, to the authority it names. A Host field that runs
-	// on past a bare CR names the host that ends there.
+	// A request that comes to the proxy directly goes to the authority its
+	// target names. One whose request line has a URL is sent there. One whose
+	// request line has a path only, as a request written to an origin server
+	// has, is answered with 400 and not sent: the Host field does not say
+	// where a request is sent. The one exception is a request with a path only
+	// that follows one with a URL on the same client connection, for a request
+	// hidden in the body of another looks like that: where the stream goes was
+	// said already, and it is written to the connection that one opened, as it
+	// came. Inside a tunnel made by CONNECT the request line has a path only,
+	// and the request goes to its Host field. The proxy ends a line by CRLF or
+	// by LF alone, so a request line that ends with a bare CR is not a request
+	// line to it, nor is one it cannot parse. Such a line is passed on
+	// untouched, with what follows it, to the authority it names, and is
+	// answered the same way when it names none. A Host field that runs on past
+	// a bare CR names the host that ends there.
 	//
 	// A request or response whose framing cannot be told apart is followed by
 	// whatever comes next on the connection, passed on untouched; the
@@ -536,12 +545,12 @@ func (p *Proxy) handleConnectRequest(ctx *Context, req *http.Request, session *S
 			}
 			brw.Writer.Reset(nconn)
 			brw.Reader.Reset(nconn)
-			return p.handle(ctx, nconn, brw)
+			return p.handleTunnel(ctx, nconn, brw)
 		}
 
 		// Prepend the previously read data to be read again by http.ReadRequest.
 		brw.Reader.Reset(io.MultiReader(bytes.NewReader(b), bytes.NewReader(buf), conn))
-		return p.handle(ctx, conn, brw)
+		return p.handleTunnel(ctx, conn, brw)
 	}
 
 	log.Debugf("martian: attempting to establish CONNECT tunnel: %s", req.URL.Host)

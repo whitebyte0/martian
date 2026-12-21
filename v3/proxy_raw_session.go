@@ -61,11 +61,27 @@ var (
 	// errRawIdle means that nothing came in from the client for a moment.
 	errRawIdle        = errors.New("martian: idle")
 	errRawNotARequest = errors.New("martian: malformed HTTP request")
+	// errRawNoURL is what a request is answered with that came to the proxy
+	// directly and names no URL in its request line.
+	errRawNoURL = errors.New("martian: the request line names no URL")
 )
 
 // ErrUpstreamClosed is the error a request is answered with when the
 // connection to the origin server ended before its response came.
 var ErrUpstreamClosed = errors.New("martian: upstream connection closed")
+
+// handleTunnel serves a connection that was made by CONNECT: what the client
+// sends through it is written to an origin server.
+func (p *Proxy) handleTunnel(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) error {
+	if !p.RawHTTP {
+		return p.handle(ctx, conn, brw)
+	}
+	// handle makes the Context of a connection from its session alone; the
+	// mark is put on that one.
+	ctx = withSession(ctx.Session())
+	ctx.Set(rawTunnelKey, true)
+	return p.handleRaw(ctx, conn, brw)
+}
 
 // Raw mode reads HTTP/1.x with the rawhttp package and sends what it read
 // unchanged. A client connection is served by two kinds of goroutines: the
@@ -87,6 +103,7 @@ func (p *Proxy) handleRaw(ctx *Context, conn net.Conn, brw *bufio.ReadWriter) er
 	}
 	s.cond = sync.NewCond(&s.mu)
 	s.tls, _ = tlsConn(conn)
+	_, s.tunnel = ctx.Get(rawTunnelKey)
 
 	err := s.clientLoop()
 	s.shutdown()
@@ -105,6 +122,10 @@ type rawSession struct {
 	brw  *bufio.ReadWriter
 	sess *Session
 	tls  *tls.Conn
+	// tunnel is set on a connection that was made by CONNECT, with or without
+	// TLS: its requests are written the way a client writes them to an origin
+	// server, with a path for a target.
+	tunnel bool
 
 	wmu sync.Mutex // serializes writes to the client
 
@@ -237,6 +258,9 @@ const (
 	rawRequestHeadKey   = "martian.rawRequestHead"
 	rawResponseHeadKey  = "martian.rawResponseHead"
 	rawStaleResponseKey = "martian.rawStaleResponse"
+	// rawTunnelKey marks the Context of a connection that was made by
+	// CONNECT. See Proxy.handleTunnel.
+	rawTunnelKey = "martian.rawTunnel"
 )
 
 // RawRequestHead returns the head of a request as the proxy received it, when

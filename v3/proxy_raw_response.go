@@ -513,7 +513,10 @@ func (s *rawSession) newRequest(h *rawhttp.Head, rl rawhttp.RequestLine, major, 
 	delete(hdr, "Host")
 	req.Close = messageCloses(hdr, major, minor)
 
-	if req.URL.Host == "" {
+	// Inside a tunnel the target is a path: the request goes to its Host
+	// field. A request that came to the proxy directly and names no URL is
+	// not sent there; nothing of it is taken for where it would go.
+	if req.URL.Host == "" && s.tunnel {
 		req.URL.Host = req.Host
 	}
 	if req.URL.Scheme == "" {
@@ -629,9 +632,12 @@ func absoluteForm(out []byte, req *http.Request, t rawTarget) []byte {
 	if sp1 < 0 || sp1 == sp2 || line[sp1+1] != '/' {
 		return out
 	}
-	host := req.Host
+	// The line is written with the authority of the URL. A request that came
+	// without one goes where the stream of its client connection goes, and is
+	// written with the authority of that; its Host field is not asked.
+	host := req.URL.Host
 	if host == "" {
-		host = req.URL.Host
+		host = t.addr
 	}
 	absolute := append([]byte{}, line[:sp1+1]...)
 	absolute = append(absolute, t.scheme+"://"+host...)
@@ -677,7 +683,9 @@ func expectsContinue(h *rawhttp.Head) bool {
 
 // parseTarget parses a request target the way net/http does, and falls back to
 // whatever can be parsed: a request with a target net/http rejects must still
-// reach the modifiers.
+// reach the modifiers. An absolute target with something in it that does not
+// parse still says where the request goes: it keeps its scheme and authority,
+// and what follows the authority is the path, as it is written.
 func parseTarget(target string) *url.URL {
 	if u, err := url.ParseRequestURI(target); err == nil {
 		return u
@@ -686,8 +694,37 @@ func parseTarget(target string) *url.URL {
 		return &url.URL{Path: "*"}
 	}
 	u, err := url.Parse(target)
-	if err != nil {
-		return &url.URL{Path: target}
+	if err == nil {
+		return u
 	}
-	return u
+	if rest, ok := restOfAbsoluteTarget(target); ok {
+		if u, err := url.ParseRequestURI(target[:len(target)-len(rest)]); err == nil && u.Host != "" {
+			switch {
+			case rest == "" || rest[0] == '/':
+				u.Path = rest
+			case rest[0] == '?':
+				u.RawQuery = rest[1:]
+			default:
+				u.Fragment = rest[1:]
+			}
+			return u
+		}
+	}
+	return &url.URL{Path: target}
+}
+
+// restOfAbsoluteTarget returns what follows the authority of an absolute
+// target: its path, with the query or fragment it ends in. ok is false when
+// the target has no scheme.
+func restOfAbsoluteTarget(target string) (rest string, ok bool) {
+	i := strings.Index(target, "://")
+	if i <= 0 {
+		return "", false
+	}
+	rest = target[i+3:]
+	j := strings.IndexAny(rest, "/?#")
+	if j < 0 {
+		return "", true
+	}
+	return rest[j:], true
 }

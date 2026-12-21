@@ -48,7 +48,12 @@ func (s *rawSession) pipeHead(line, term []byte) (handled bool, err error) {
 	host, scheme := s.pipeAuthority(line, h)
 	hostname, port := splitHostPort(host)
 	if host == "" || hostname == "" {
-		return true, errRawNotARequest
+		// Nothing says where the request goes. It is answered like a request
+		// whose line could be parsed and named no URL.
+		if werr := s.writeResponse(s.noURLResponse(), true); werr != nil {
+			log.Errorf("martian: failed to answer a request whose line names no URL: %v", werr)
+		}
+		return true, errRawNoURL
 	}
 	if port == "" {
 		port = defaultPort(scheme)
@@ -88,9 +93,12 @@ func (s *rawSession) pipeHead(line, term []byte) (handled bool, err error) {
 
 // pipeAuthority says where a request goes whose first line is not a request
 // line, and by what scheme: to the authority its target names when the line
-// has one, else to the first Host field of its head. The line ended by LF
-// alone, but a server may end it at a bare CR: what follows the CR on the
-// line is read as fields of the head then, before the lines that follow.
+// has one. The line ended by LF alone, but a server may end it at a bare CR:
+// what follows the CR on the line is fields of the head then, before the lines
+// that follow. A request that comes to the proxy directly goes where its line
+// says and nowhere else. Inside a tunnel the line has a path for a target, and
+// the request goes to the first Host field of its head, those after the bare CR
+// included.
 func (s *rawSession) pipeAuthority(line []byte, h *rawhttp.Head) (host, scheme string) {
 	scheme = "http"
 	if s.tls != nil {
@@ -103,6 +111,9 @@ func (s *rawSession) pipeAuthority(line []byte, h *rawhttp.Head) (host, scheme s
 			scheme = u.Scheme
 		}
 		return host, scheme
+	}
+	if !s.tunnel {
+		return "", scheme
 	}
 	if len(parts) > 1 {
 		crlf := []byte("\r\n")

@@ -110,7 +110,7 @@ func TestRawHTTPSmuggledStream(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, wire)
+	write(t, conn, toProxy(wire, o))
 	if r := waitBytes(t, got); r != wire {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wire)
 	}
@@ -160,7 +160,7 @@ func TestRawHTTPStaleResponseGoesToNextRequest(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, req1)
+	write(t, conn, toProxy(req1, o))
 	if r := waitBytes(t, got); r != req1 {
 		t.Errorf("the origin received %q", r)
 	}
@@ -168,7 +168,7 @@ func TestRawHTTPStaleResponseGoesToNextRequest(t *testing.T) {
 		t.Errorf("the client received %q", r)
 	}
 
-	write(t, conn, req2)
+	write(t, conn, toProxy(req2, o))
 	if r := waitBytes(t, got); r != req2 {
 		t.Errorf("the origin received %q", r)
 	}
@@ -193,7 +193,7 @@ func TestRawHTTPKeepAlive(t *testing.T) {
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
 	for _, want := range requests {
-		write(t, conn, want)
+		write(t, conn, toProxy(want, o))
 		if r := waitBytes(t, got); r != want {
 			t.Errorf("the origin received %q", r)
 		}
@@ -222,12 +222,12 @@ func TestRawHTTPTargetChange(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, reqA)
+	write(t, conn, toProxy(reqA, a))
 	if r := waitBytes(t, gotA); r != reqA {
 		t.Errorf("origin A received %q", r)
 	}
 	readFull(t, conn, len(response))
-	write(t, conn, reqB)
+	write(t, conn, toProxy(reqB, b))
 	if r := waitBytes(t, gotB); r != reqB {
 		t.Errorf("origin B received %q", r)
 	}
@@ -250,7 +250,7 @@ func TestRawHTTPTrailingBytesRelayed(t *testing.T) {
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
 	request := "GET / HTTP/1.1\r\nHost: " + o + "\r\n\r\n"
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	if r := collect(t, got, len(request)); r != request {
 		t.Errorf("the origin received %q", r)
 	}
@@ -279,7 +279,7 @@ func TestRawHTTPMalformedChunkRelayed(t *testing.T) {
 	conn := dialProxy(t, addr)
 	wire := "POST / HTTP/1.1\r\nHost: " + o + "\r\nTransfer-Encoding: chunked\r\n\r\n" +
 		"zz\r\nhello=world\r\n\r\nGET /after HTTP/1.1\r\nHost: " + o + "\r\n\r\n"
-	write(t, conn, wire)
+	write(t, conn, toProxy(wire, o))
 	if r := collect(t, got, len(wire)); r != wire {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wire)
 	}
@@ -293,7 +293,8 @@ func TestRawHTTPMalformedChunkRelayed(t *testing.T) {
 }
 
 // A request whose first line is not a request line cannot be parsed, but it
-// is still a request to the origin: it is sent as it is when it names a host.
+// is still a request to the origin: it is sent as it is when its line names a
+// URL.
 func TestRawHTTPMalformedRequestLine(t *testing.T) {
 	const response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 	got := make(chan string, 16)
@@ -301,7 +302,7 @@ func TestRawHTTPMalformedRequestLine(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	wire := "GET  / HTTP/1.1\r\nHost: " + o + "\r\nX-A: 1\r\n\r\n"
+	wire := "GET  http://" + o + "/ HTTP/1.1\r\nHost: " + o + "\r\nX-A: 1\r\n\r\n"
 	write(t, conn, wire)
 	if r := collect(t, got, len(wire)); r != wire {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wire)
@@ -315,30 +316,22 @@ func TestRawHTTPMalformedRequestLine(t *testing.T) {
 	}
 }
 
-func TestRawHTTPMalformedRequestWithoutHost(t *testing.T) {
-	_, addr := rawProxy(t)
-	conn := dialProxy(t, addr)
-	write(t, conn, "GET  / HTTP/1.1\r\nX-A: 1\r\n\r\n")
-	if r := readToEnd(t, conn); r != "" {
-		t.Errorf("the client received %q, want nothing", r)
-	}
-}
-
 // At the start of a connection a request line is waited for like any other,
 // however slowly the client sends it.
 func TestRawHTTPSlowFirstLine(t *testing.T) {
 	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 	got := make(chan []byte, 1)
 	o, setHandler := pendingOrigin(t)
-	request := "GET / HTTP/1.1\r\nHost: " + o + "\r\n\r\n"
-	setHandler(canned(t, len(request), response, got))
+	want := "GET / HTTP/1.1\r\nHost: " + o + "\r\n\r\n"
+	setHandler(canned(t, len(want), response, got))
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
+	request := toProxy(want, o)
 	write(t, conn, request[:10])
 	time.Sleep(3 * defaultRawGracePeriod)
 	write(t, conn, request[10:])
-	if r := waitBytes(t, got); r != request {
+	if r := waitBytes(t, got); r != want {
 		t.Errorf("the origin received %q", r)
 	}
 	if r := readFull(t, conn, len(response)); r != response {
@@ -367,7 +360,7 @@ func TestRawHTTPContinue(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, head)
+	write(t, conn, toProxy(head, o))
 	if r := waitBytes(t, got); r != head {
 		t.Errorf("the origin received %q", r)
 	}
@@ -400,11 +393,11 @@ func TestRawHTTPEarlyResponse(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, "POST / HTTP/1.1\r\nHost: "+o+"\r\nContent-Length: 5\r\n\r\nabc")
+	write(t, conn, toProxy("POST / HTTP/1.1\r\nHost: "+o+"\r\nContent-Length: 5\r\n\r\nabc", o))
 	if r := readFull(t, conn, len(response)); r != response {
 		t.Errorf("the client received %q", r)
 	}
-	write(t, conn, "deGET /next HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+	write(t, conn, "deGET http://"+o+"/next HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
 	if r := readFull(t, conn, len(response)); r != response {
 		t.Errorf("the client received %q", r)
 	}
@@ -432,7 +425,7 @@ func TestRawHTTPRetryIdleConnection(t *testing.T) {
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
 	request := "GET / HTTP/1.1\r\nHost: " + o + "\r\n\r\n"
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	if r := waitBytes(t, got); r != request {
 		t.Errorf("the origin received %q", r)
 	}
@@ -440,7 +433,7 @@ func TestRawHTTPRetryIdleConnection(t *testing.T) {
 	<-conns
 	time.Sleep(100 * time.Millisecond)
 
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	if r := waitBytes(t, got); r != request {
 		t.Errorf("the origin received %q", r)
 	}
@@ -466,12 +459,12 @@ func TestRawHTTPNoRetryForRequestWithBody(t *testing.T) {
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
 	request := "POST / HTTP/1.1\r\nHost: " + o + "\r\nContent-Length: 4\r\n\r\nbody"
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	readFull(t, conn, len("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
 	<-conns
 	time.Sleep(100 * time.Millisecond)
 
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
 		t.Fatalf("http.ReadResponse(): %v", err)
@@ -498,7 +491,7 @@ func TestRawHTTPOriginUnreachable(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, "GET / HTTP/1.1\r\nHost: "+dead+"\r\n\r\n")
+	write(t, conn, toProxy("GET / HTTP/1.1\r\nHost: "+dead+"\r\n\r\n", dead))
 	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil {
 		t.Fatalf("http.ReadResponse(): %v", err)
@@ -509,7 +502,7 @@ func TestRawHTTPOriginUnreachable(t *testing.T) {
 	}
 
 	// The connection is still good for a request that can be served.
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	if r := waitBytes(t, got); r != request {
 		t.Errorf("the origin received %q", r)
 	}
@@ -542,7 +535,7 @@ func TestRawHTTPCloseAfterResponse(t *testing.T) {
 
 			_, addr := rawProxy(t)
 			conn := dialProxy(t, addr)
-			write(t, conn, strings.ReplaceAll(tc.request, "ORIGIN", o))
+			write(t, conn, toProxy(strings.ReplaceAll(tc.request, "ORIGIN", o), o))
 			waitBytes(t, got)
 			if r := readToEnd(t, conn); r != tc.response {
 				t.Errorf("the client received %q, want %q and the end of the connection", r, tc.response)
@@ -568,7 +561,7 @@ func TestRawHTTPHead(t *testing.T) {
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
 	for i := 0; i < 2; i++ {
-		write(t, conn, request)
+		write(t, conn, toProxy(request, o))
 		if r := waitBytes(t, got); r != request {
 			t.Errorf("the origin received %q", r)
 		}

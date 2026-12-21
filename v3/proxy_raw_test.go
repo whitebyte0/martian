@@ -147,6 +147,9 @@ func wire(t *testing.T, addr, request, response string) (o, toOrigin, toClient s
 
 // wireSent is wire for a request the proxy does not write as it read it:
 // sent is what the origin is to receive.
+//
+// The client writes request the way one writes a request to a proxy: see
+// toProxy. ORIGIN stands for the address of the origin.
 func wireSent(t *testing.T, addr, request, sent, response string) (o, toOrigin, toClient string) {
 	t.Helper()
 	got := make(chan []byte, 4)
@@ -155,8 +158,26 @@ func wireSent(t *testing.T, addr, request, sent, response string) (o, toOrigin, 
 	handle = canned(t, len(strings.ReplaceAll(sent, "ORIGIN", o)), response, got)
 
 	conn := dialProxy(t, addr)
-	write(t, conn, strings.ReplaceAll(request, "ORIGIN", o))
+	write(t, conn, toProxy(strings.ReplaceAll(request, "ORIGIN", o), o))
 	return o, waitBytes(t, got), readFull(t, conn, len(response))
+}
+
+// toProxy is request as a client writes it to the proxy. A request that comes
+// to the proxy directly says where it goes in its request line, with an
+// absolute URL: a target that is a path is written with the URL of o in front
+// of it. Nothing else of the request differs. The origin is to receive the
+// request as it was.
+func toProxy(request, o string) string {
+	line, rest := request, ""
+	if i := strings.IndexAny(request, "\r\n"); i >= 0 {
+		line, rest = request[:i], request[i:]
+	}
+	first := strings.Index(line, " ")
+	last := strings.LastIndex(line, " ")
+	if first < 0 || last <= first || !strings.HasPrefix(line[first+1:last], "/") {
+		return request
+	}
+	return line[:first+1] + "http://" + o + line[first+1:] + rest
 }
 
 // roundtrip wires one request through a fresh proxy and a fresh origin.
@@ -181,7 +202,6 @@ func TestRawHTTPRequestsAsIs(t *testing.T) {
 		{"http/1.0", "GET / HTTP/1.0\r\nHost: ORIGIN\r\n\r\n"},
 		{"http/1.0 keep-alive with body", "POST / HTTP/1.0\r\nHost: ORIGIN\r\nConnection: keep-alive\r\nContent-Length: 3\r\n\r\nabc"},
 		{"absolute-form", "GET http://ORIGIN/abs?q=1 HTTP/1.1\r\nHost: other.example\r\nX: y\r\n\r\n"},
-		{"asterisk-form", "OPTIONS * HTTP/1.1\r\nHost: ORIGIN\r\n\r\n"},
 		{"lowercase method", "get / HTTP/1.1\r\nHost: ORIGIN\r\n\r\n"},
 		{"obs-fold", "GET / HTTP/1.1\r\nHost: ORIGIN\r\nX-Long: p1\r\n  p2\r\n\t p3\r\nX-After: y\r\n\r\n"},
 		{"line without colon", "GET / HTTP/1.1\r\nHost: ORIGIN\r\nno colon here\r\nX-After: y\r\n\r\n"},
@@ -222,6 +242,19 @@ func TestRawHTTPRequestsAsIs(t *testing.T) {
 			}
 		})
 	}
+
+	// A request with an asterisk for a target is one a client writes to an
+	// origin server: inside a tunnel it is passed on as it was read.
+	t.Run("asterisk-form", func(t *testing.T) {
+		const request = "OPTIONS * HTTP/1.1\r\nHost: ORIGIN\r\n\r\n"
+		o, toOrigin, toClient := mitmWire(t, request, response)
+		if want := strings.ReplaceAll(request, "ORIGIN", o); toOrigin != want {
+			t.Errorf("the origin received\n got %q\nwant %q", toOrigin, want)
+		}
+		if toClient != response {
+			t.Errorf("the client received\n got %q\nwant %q", toClient, response)
+		}
+	})
 }
 
 func TestRawHTTPResponsesAsIs(t *testing.T) {
@@ -282,7 +315,7 @@ func TestRawHTTPResponsesUntilClose(t *testing.T) {
 
 			_, addr := rawProxy(t)
 			conn := dialProxy(t, addr)
-			write(t, conn, strings.ReplaceAll(request, "ORIGIN", o))
+			write(t, conn, toProxy(strings.ReplaceAll(request, "ORIGIN", o), o))
 			if r := waitBytes(t, got); r != strings.ReplaceAll(request, "ORIGIN", o) {
 				t.Errorf("the origin received %q", r)
 			}
@@ -319,7 +352,7 @@ func TestRawHTTPCutResponseEndsTheConnection(t *testing.T) {
 
 			_, addr := rawProxy(t)
 			conn := dialProxy(t, addr)
-			write(t, conn, strings.ReplaceAll(request, "ORIGIN", o))
+			write(t, conn, toProxy(strings.ReplaceAll(request, "ORIGIN", o), o))
 			if r := waitBytes(t, got); r != strings.ReplaceAll(request, "ORIGIN", o) {
 				t.Errorf("the origin received %q", r)
 			}

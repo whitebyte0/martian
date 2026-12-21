@@ -76,7 +76,7 @@ func TestRawResponseStale(t *testing.T) {
 			p.SetResponseModifier(tm)
 
 			conn := dialProxy(t, addr)
-			write(t, conn, "GET /1 HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+			write(t, conn, toProxy("GET /1 HTTP/1.1\r\nHost: "+o+"\r\n\r\n", o))
 			first := "HTTP/1.1 200 OK\r\nX-N: 1\r\nContent-Length: 1\r\n\r\n1"
 			if r := readFull(t, conn, len(first)); r != first {
 				t.Fatalf("the client received %q, want %q", r, first)
@@ -86,7 +86,7 @@ func TestRawResponseStale(t *testing.T) {
 			}
 			// The second response has time to arrive before the next request.
 			time.Sleep(300 * time.Millisecond)
-			write(t, conn, "GET /2 HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+			write(t, conn, toProxy("GET /2 HTTP/1.1\r\nHost: "+o+"\r\n\r\n", o))
 			if r := readFull(t, conn, len(smuggled)); r != smuggled {
 				t.Fatalf("the client received %q, want the response that was waiting, %q", r, smuggled)
 			}
@@ -110,7 +110,7 @@ func TestRawResponseNotStale(t *testing.T) {
 	p.SetResponseModifier(tm)
 
 	conn := dialProxy(t, addr)
-	request := func(i int) string { return fmt.Sprintf("GET /%d HTTP/1.1\r\nHost: %s\r\n\r\n", i, o) }
+	request := func(i int) string { return toProxy(fmt.Sprintf("GET /%d HTTP/1.1\r\nHost: %s\r\n\r\n", i, o), o) }
 	response := func(i int) string {
 		return fmt.Sprintf("HTTP/1.1 200 OK\r\nX-N: %d\r\nContent-Length: 1\r\n\r\n%d", i, i)
 	}

@@ -28,19 +28,30 @@ import (
 )
 
 // request handles one parsed request: it runs the request modifier, writes
-// the request to an origin server and queues it for its response.
+// the request to an origin server and queues it for its response. A request
+// that came to the proxy directly and names no URL in its request line is
+// answered, not sent, unless a request before it on the connection said where
+// the stream goes.
 func (s *rawSession) request(h *rawhttp.Head, rl rawhttp.RequestLine, bodyDeadline time.Time) error {
 	p := s.p
 	major, minor, _ := http.ParseHTTPVersion(rl.Proto)
 	frame := rawhttp.RequestFrame(h, major, minor)
 
 	req := s.newRequest(h, rl, major, minor, frame)
+	// newRequest leaves the URL without a host only for a request that names
+	// none in its line and did not come through a tunnel. Where such a request
+	// goes was said by the request that opened the stream of its client
+	// connection, when there is one: it is written there, as it came. Its Host
+	// field is not asked. With no stream to go with it is refused.
+	noURL := !s.tunnel && req.URL.Host == ""
+	refused := noURL && !s.hasStream()
 	ctx := withSession(s.sess)
 	req = req.WithContext(ctx.addToContext(req.Context()))
 	ctx.Set(rawRequestHeadKey, h)
 
 	ex := &rawExchange{req: req, head: h, base: rawhttp.SnapshotRequest(req), frame: frame}
-	if frame.Kind == rawhttp.FramingLength || frame.Kind == rawhttp.FramingChunked {
+	// The body of a request that is not sent is not read either.
+	if !refused && (frame.Kind == rawhttp.FramingLength || frame.Kind == rawhttp.FramingChunked) {
 		ex.body = rawhttp.NewBody(s.br, frame)
 		req.Body = ex.body
 		req.Trailer = announcedTrailers(h)
@@ -65,12 +76,20 @@ func (s *rawSession) request(h *rawhttp.Head, rl rawhttp.RequestLine, bodyDeadli
 	if ctx.SkippingRoundTrip() {
 		return s.skipRoundTrip(ex)
 	}
-	s.planBody(ex)
-
-	target, err := s.target(req)
-	if err != nil {
-		return s.failRequest(ex, nil, err)
+	var target rawTarget
+	if noURL {
+		// The stream may have ended while the request was being read.
+		var ok bool
+		if target, ok = s.streamTarget(); !ok {
+			return s.refuseRequest(ex)
+		}
+	} else {
+		var err error
+		if target, err = s.target(req); err != nil {
+			return s.failRequest(ex, nil, err)
+		}
 	}
+	s.planBody(ex)
 	ex.target = target
 
 	out, err := resolveFor(target)(h, ex.base, req)
@@ -104,6 +123,25 @@ func (s *rawSession) request(h *rawhttp.Head, rl rawhttp.RequestLine, bodyDeadli
 		return nil
 	}
 	return s.awaitUpgrade(ex)
+}
+
+// hasStream reports whether a request with a URL opened the stream of the
+// client connection, to a connection to an origin server that is still open.
+func (s *rawSession) hasStream() bool {
+	_, ok := s.streamTarget()
+	return ok
+}
+
+// streamTarget is where the stream of the client connection goes: the target
+// of its connection to an origin server that is still open. ok is false when
+// there is none.
+func (s *rawSession) streamTarget() (t rawTarget, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.up == nil || s.up.closed {
+		return rawTarget{}, false
+	}
+	return s.up.target, true
 }
 
 // planBody decides how the body of ex is sent: as it was read, or as the body
@@ -519,6 +557,36 @@ func (s *rawSession) unsentHead(ex *rawExchange) []byte {
 		return nil
 	}
 	return out
+}
+
+// rawNoURLBody explains the answer to a request whose request line names no
+// URL.
+const rawNoURLBody = "The request was not sent: its request line names no URL.\n" +
+	"\n" +
+	"A request sent to a proxy says where it goes in its request line:\n" +
+	"\n" +
+	"    GET http://host/path HTTP/1.1\n" +
+	"\n" +
+	"The Host field does not say where a request is sent.\n"
+
+// refuseRequest answers a request that came to the proxy directly and names
+// no URL in its request line. The request is not sent and its body is not
+// read, so the connection is closed after the answer rather than kept for a
+// next request. The request is still one a tap keeps: it is told with the head
+// as it came.
+func (s *rawSession) refuseRequest(ex *rawExchange) error {
+	log.Infof("martian: request not sent, its line names no URL: %q", ex.req.RequestURI)
+	res := proxyutil.NewResponse(http.StatusBadRequest, strings.NewReader(rawNoURLBody), ex.req)
+	s.p.warning(res.Header, errRawNoURL)
+	return s.answerLocally(ex, res, ex.head.Raw, true)
+}
+
+// noURLResponse is the answer to bytes that came to the proxy directly and
+// began with a request line that names no URL.
+func (s *rawSession) noURLResponse() *http.Response {
+	res := proxyutil.NewResponse(http.StatusBadRequest, strings.NewReader(rawNoURLBody), nil)
+	s.p.warning(res.Header, errRawNoURL)
+	return res
 }
 
 // resolveFor returns the func that makes the head of a request, as it was

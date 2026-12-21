@@ -124,7 +124,7 @@ func TestRawTap(t *testing.T) {
 			}
 
 			conn := dialProxy(t, addr)
-			write(t, conn, request)
+			write(t, conn, toProxy(request, o))
 			if r := waitBytes(t, got); r != sent {
 				t.Errorf("the origin received\n got %q\nwant %q", r, sent)
 			}
@@ -153,7 +153,7 @@ func TestRawTapStreamsBody(t *testing.T) {
 	}
 
 	conn := dialProxy(t, addr)
-	write(t, conn, request[:len(request)-len(body)])
+	write(t, conn, toProxy(request[:len(request)-len(body)], o))
 	// The head goes out before the body arrives.
 	time.Sleep(300 * time.Millisecond)
 	write(t, conn, body)
@@ -189,7 +189,7 @@ func TestRawTapRelaysRest(t *testing.T) {
 	conn := dialProxy(t, addr)
 	head := "POST / HTTP/1.1\r\nHost: " + o + "\r\nTransfer-Encoding: chunked\r\n\r\n"
 	wire := head + "zz\r\nhello\r\n\r\nGET /after HTTP/1.1\r\nHost: " + o + "\r\n\r\n"
-	write(t, conn, wire)
+	write(t, conn, toProxy(wire, o))
 	if r := collect(t, got, len(wire)); r != wire {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wire)
 	}
@@ -233,7 +233,7 @@ func TestRawTapToldBeforeWriting(t *testing.T) {
 	}
 
 	conn := dialProxy(t, addr)
-	write(t, conn, wire)
+	write(t, conn, toProxy(wire, o))
 	if r := waitBytes(t, got); r != wire {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wire)
 	}
@@ -258,7 +258,7 @@ func TestRawTapTruncates(t *testing.T) {
 	}
 
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	if c := waitTap(t, taps); c.wire != request[:24] || c.complete {
 		t.Errorf("RawTap got %q (complete %v), want the first 24 bytes, incomplete", c.wire, c.complete)
 	}
@@ -284,8 +284,8 @@ func readBody(req *http.Request) {
 }
 
 // A request the proxy did not write to an origin is told with the bytes it
-// would have been written with: one it answers itself, and one whose origin
-// it cannot reach. One whose head cannot be made is not told.
+// would have been written with: one it answers itself, one it refuses, and one
+// whose origin it cannot reach. One whose head cannot be made is not told.
 func TestRawTapUnsentRequests(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -293,19 +293,22 @@ func TestRawTapUnsentRequests(t *testing.T) {
 		edit    func(*http.Request)
 		want    string // "" when the request is not told
 	}{
-		{"answered by the proxy", "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+		{"answered by the proxy", "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
 			func(req *http.Request) { NewContext(req).SkipRoundTrip() },
 			"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"},
-		{"answered by the proxy, with a body", "POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
+		{"answered by the proxy, with a body", "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello",
 			func(req *http.Request) {
 				readBody(req)
 				NewContext(req).SkipRoundTrip()
 			},
 			"POST / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello"},
-		{"origin unreachable", "GET / HTTP/1.1\r\nHost: DEAD\r\n\r\n",
+		{"refused: no URL in the request line", "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+			func(*http.Request) {},
+			"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"},
+		{"origin unreachable", "GET http://DEAD/ HTTP/1.1\r\nHost: DEAD\r\n\r\n",
 			func(*http.Request) {},
 			"GET / HTTP/1.1\r\nHost: DEAD\r\n\r\n"},
-		{"origin unreachable, with a body", "POST / HTTP/1.1\r\nHost: DEAD\r\nContent-Length: 5\r\n\r\nhello",
+		{"origin unreachable, with a body", "POST http://DEAD/ HTTP/1.1\r\nHost: DEAD\r\nContent-Length: 5\r\n\r\nhello",
 			readBody,
 			"POST / HTTP/1.1\r\nHost: DEAD\r\nContent-Length: 5\r\n\r\nhello"},
 		{"no head to write", "GET ftp://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n",
@@ -379,7 +382,7 @@ func TestRawTapTruncatesUnsent(t *testing.T) {
 			sent := strings.ReplaceAll(tc.sent, "DEAD", dead)
 			p.RawTapLimit = int64(len(sent) - 3)
 			conn := dialProxy(t, addr)
-			write(t, conn, strings.ReplaceAll(request, "DEAD", dead))
+			write(t, conn, toProxy(strings.ReplaceAll(request, "DEAD", dead), dead))
 			if head := readHead(t, conn); !strings.HasPrefix(head, "HTTP/1.1 ") {
 				t.Errorf("the client got %q, want a response", head)
 			}

@@ -28,7 +28,9 @@ import (
 	"github.com/whitebyte0/martian/v3/nosigpipe"
 )
 
-// target returns where req is sent.
+// target returns where req is sent: where its URL says. The Host field does
+// not say where a request is sent; inside a tunnel, where the request line has
+// a path for a target, newRequest made it the host of the URL.
 func (s *rawSession) target(req *http.Request) (rawTarget, error) {
 	switch req.URL.Scheme {
 	case "http", "https":
@@ -36,9 +38,6 @@ func (s *rawSession) target(req *http.Request) (rawTarget, error) {
 		return rawTarget{}, fmt.Errorf("martian: unsupported scheme: %q", req.URL.Scheme)
 	}
 	host := req.URL.Host
-	if host == "" {
-		host = req.Host
-	}
 	if host == "" {
 		return rawTarget{}, fmt.Errorf("http: no Host in request URL")
 	}

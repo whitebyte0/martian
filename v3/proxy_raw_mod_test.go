@@ -112,6 +112,9 @@ func TestRawHeads(t *testing.T) {
 	request := "POST /p HTTP/1.1\r\nHost: " + o + "\r\ncontent-length: 5\r\nx-A:   1 \r\n\r\nhello"
 	wantRequest := "POST /p HTTP/1.1\r\nHost: " + o + "\r\ncontent-length: 5\r\nx-A: 2\r\n\r\nhello"
 	setHandler(canned(t, len(wantRequest), response, got))
+	// What the client writes, and what the modifier sees it forwarded as: with
+	// the URL in the request line, the way a client writes one to a proxy.
+	sent, wantSent := toProxy(request, o), toProxy(wantRequest, o)
 
 	p, addr := rawProxy(t)
 	tm := martiantest.NewModifier()
@@ -142,14 +145,14 @@ func TestRawHeads(t *testing.T) {
 	p.SetResponseModifier(tm)
 
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, sent)
 	// A head is the start line and the fields: the body is not part of it.
-	wantHead := wantRequest[:len(wantRequest)-len("hello")]
+	wantHead := wantSent[:len(wantSent)-len("hello")]
 	if r := waitBytes(t, got); r != wantRequest || forwarded != wantHead {
 		t.Errorf("forwarded\nsent %q\n seen %q\nwant %q", r, forwarded, wantRequest)
 	}
-	if reqHead != request[:len(request)-len("hello")] {
-		t.Errorf("RawRequestHead = %q, want %q", reqHead, request)
+	if reqHead != sent[:len(sent)-len("hello")] {
+		t.Errorf("RawRequestHead = %q, want %q", reqHead, sent)
 	}
 	if r := readFull(t, conn, len(response)); r != response || resHead != response[:len(response)-2] {
 		t.Errorf("response: client got %q, head %q, want %q", r, resHead, response)
@@ -185,7 +188,7 @@ func TestRawHTTPModifierSetsContentLength(t *testing.T) {
 			p.SetRequestModifier(tm)
 
 			conn := dialProxy(t, addr)
-			write(t, conn, wire)
+			write(t, conn, toProxy(wire, o))
 			if r := waitBytes(t, got); r != wire {
 				t.Errorf("the origin received\n got %q\nwant %q", r, wire)
 			}
@@ -212,7 +215,7 @@ func TestRawHTTPModifierReadsMalformedBody(t *testing.T) {
 
 	conn := dialProxy(t, addr)
 	wire := "POST / HTTP/1.1\r\nHost: " + o + "\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nhello=world\r\n\r\nGET /after HTTP/1.1\r\nHost: " + o + "\r\n\r\n"
-	write(t, conn, wire)
+	write(t, conn, toProxy(wire, o))
 	if r := collect(t, got, len(wire)); r != wire {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wire)
 	}
@@ -278,7 +281,7 @@ func TestRawHTTPModifierEdits(t *testing.T) {
 	p.SetResponseModifier(tm)
 
 	conn := dialProxy(t, addr)
-	write(t, conn, "GET /p?q=1 HTTP/1.1\r\nHost: "+o+"\r\nzz: 1\r\nAA:   2  \r\nx-Keep: k\r\n\r\n")
+	write(t, conn, toProxy("GET /p?q=1 HTTP/1.1\r\nHost: "+o+"\r\nzz: 1\r\nAA:   2  \r\nx-Keep: k\r\n\r\n", o))
 	if r := waitBytes(t, got); r != wantRequest {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wantRequest)
 	}
@@ -311,7 +314,7 @@ func TestRawHTTPModifierReplacesBody(t *testing.T) {
 	p.SetResponseModifier(tm)
 
 	conn := dialProxy(t, addr)
-	write(t, conn, "POST / HTTP/1.1\r\nHost: "+o+"\r\ncontent-length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+	write(t, conn, toProxy("POST / HTTP/1.1\r\nHost: "+o+"\r\ncontent-length: 5\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", o))
 	if r := waitBytes(t, got); r != wantRequest {
 		t.Errorf("the origin received\n got %q\nwant %q", r, wantRequest)
 	}
@@ -360,7 +363,7 @@ func TestRawHTTPDialTargetChange(t *testing.T) {
 	p.SetRequestModifier(tm)
 
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	if r := waitBytes(t, gotB); r != request {
 		t.Errorf("origin B received\n got %q\nwant %q", r, request)
 	}
@@ -387,7 +390,7 @@ func TestRawSetDialContext(t *testing.T) {
 	})
 
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, "example.test:8080"))
 	if r := waitBytes(t, got); r != request {
 		t.Errorf("the origin received %q", r)
 	}
@@ -417,14 +420,14 @@ func TestRawHTTPSkipRoundTrip(t *testing.T) {
 
 	conn := dialProxy(t, addr)
 	// The body of the skipped request is read all the same.
-	write(t, conn, "POST /skip HTTP/1.1\r\nHost: "+o+"\r\nContent-Length: 5\r\n\r\nhello")
+	write(t, conn, toProxy("POST /skip HTTP/1.1\r\nHost: "+o+"\r\nContent-Length: 5\r\n\r\nhello", o))
 	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
 	if err != nil || res.StatusCode != http.StatusOK {
 		t.Fatalf("http.ReadResponse(): %v, %v", res, err)
 	}
 	res.Body.Close()
 
-	write(t, conn, next)
+	write(t, conn, toProxy(next, o))
 	if r := waitBytes(t, got); r != next {
 		t.Errorf("the origin received\n got %q\nwant %q", r, next)
 	}
@@ -548,6 +551,60 @@ func throughMITM(t *testing.T, conn net.Conn, addr string, ca *x509.Certificate)
 	return tlsconn
 }
 
+// mitmWire sends one request through a MITM'd connection, in front of a TLS
+// origin that answers with response. It returns the address of the origin,
+// what the origin received and what the client received. ORIGIN stands for the
+// address of the origin; sent is what the origin is to receive, request by
+// default.
+//
+// Inside such a connection the request is written the way a client writes one
+// to an origin server, with a path for a target, and it goes to its Host field.
+func mitmWire(t *testing.T, request, response string) (o, toOrigin, toClient string) {
+	t.Helper()
+	return mitmWireSent(t, request, request, response)
+}
+
+func mitmWireSent(t *testing.T, request, sent, response string) (o, toOrigin, toClient string) {
+	t.Helper()
+	p, addr := rawProxy(t)
+	return mitmSent(t, p, addr, request, sent, response)
+}
+
+// mitmSent is mitmWireSent for the proxy p, at addr, with whatever the test
+// set up on it.
+func mitmSent(t *testing.T, p *Proxy, addr, request, sent, response string) (o, toOrigin, toClient string) {
+	t.Helper()
+	if *withHandler {
+		t.Skip("skipping in handler mode")
+	}
+	mc, ca := mitmAuthority(t)
+	originCA, originPriv, err := mitm.NewAuthority("localhost", "Origin", time.Hour)
+	if err != nil {
+		t.Fatalf("mitm.NewAuthority(): %v", err)
+	}
+	originCfg, err := mitm.NewConfig(originCA, originPriv)
+	if err != nil {
+		t.Fatalf("mitm.NewConfig(): %v", err)
+	}
+
+	got := make(chan []byte, 4)
+	var handle func(net.Conn)
+	var port string
+	o = tlsOrigin(t, originCfg, func(c net.Conn) { handle(c) })
+	_, port, _ = net.SplitHostPort(o)
+	o = "localhost:" + port
+	handle = canned(t, len(strings.ReplaceAll(sent, "ORIGIN", o)), response, got)
+
+	p.SetMITM(mc)
+	roots := x509.NewCertPool()
+	roots.AddCert(originCA)
+	p.SetRoundTripper(&http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}})
+
+	tlsconn := throughMITM(t, dialProxy(t, addr), o, ca)
+	write(t, tlsconn, strings.ReplaceAll(request, "ORIGIN", o))
+	return o, waitBytes(t, got), readFull(t, tlsconn, len(response))
+}
+
 // Inside a MITM'd connection a request whose first line is not a request line
 // is passed on with its head as it was, to the port the head names.
 func TestRawHTTPMITMMalformedRequestLine(t *testing.T) {
@@ -627,7 +684,7 @@ func TestRawHTTPUpgrade(t *testing.T) {
 	conn := dialProxy(t, addr)
 	// Bytes that follow the request right away are not lost.
 	early := "sent before the switch\x00\xff"
-	write(t, conn, request+early)
+	write(t, conn, toProxy(request, o)+early)
 	if r := waitBytes(t, got); r != request {
 		t.Errorf("the origin received %q", r)
 	}
@@ -662,7 +719,7 @@ func TestRawHTTPUpstreamProxy(t *testing.T) {
 	p, addr := rawProxy(t)
 	p.SetUpstreamProxy(&url.URL{Scheme: "http", Host: o})
 	conn := dialProxy(t, addr)
-	write(t, conn, "GET /via-proxy HTTP/1.1\r\nHost: example.test\r\nX-A: 1\r\n\r\n")
+	write(t, conn, "GET http://example.test/via-proxy HTTP/1.1\r\nHost: example.test\r\nX-A: 1\r\n\r\n")
 	if r := waitBytes(t, got); string(r) != "GET http://example.test/via-proxy HTTP/1.1\r\nHost: example.test\r\nX-A: 1\r\n\r\n" {
 		t.Errorf("the upstream proxy received %q", r)
 	}
@@ -683,7 +740,7 @@ func TestRawHTTPReadHeaderTimeout(t *testing.T) {
 	p, addr := rawProxy(t)
 	p.ReadHeaderTimeout = 300 * time.Millisecond
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	readFull(t, conn, len(response))
 	if all := readToEnd(t, conn); all != "" {
 		t.Errorf("the client received %q", all)
@@ -700,7 +757,7 @@ func TestRawHTTPCloseAfterReply(t *testing.T) {
 	p, addr := rawProxy(t)
 	p.CloseAfterReply = true
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	if all := readToEnd(t, conn); all != response {
 		t.Errorf("the client received %q, want %q and the end of the connection", all, response)
 	}
@@ -851,11 +908,11 @@ func TestRawHTTPModifierChangesFraming(t *testing.T) {
 			p.SetResponseModifier(tm)
 
 			conn := dialProxy(t, addr)
-			write(t, conn, sent)
+			write(t, conn, toProxy(sent, o))
 			if r := readFull(t, conn, len(tc.replied)); r != tc.replied {
 				t.Errorf("the client received\n got %q\nwant %q", r, tc.replied)
 			}
-			write(t, conn, want[1])
+			write(t, conn, toProxy(want[1], o))
 			if r := readFull(t, conn, len(second)); r != second {
 				t.Errorf("the client received for the second request\n got %q\nwant %q", r, second)
 			}

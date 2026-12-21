@@ -184,7 +184,7 @@ func TestRawAnalysisMemoryOfABody(t *testing.T) {
 						writeBody(conn, size)
 					})
 					use = measure(func() {
-						write(t, conn, "GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+						write(t, conn, toProxy("GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n", o))
 						readHead(t, conn)
 						if n, err := io.CopyN(io.Discard, conn, int64(size)); err != nil || n != int64(size) {
 							t.Errorf("the client received %d of %d bytes: %v", n, size, err)
@@ -196,7 +196,7 @@ func TestRawAnalysisMemoryOfABody(t *testing.T) {
 					head := fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: %s\r\nContent-Length: %d\r\n\r\n", o, size)
 					setHandler(draining(len(head)+size, response0, done))
 					use = measure(func() {
-						write(t, conn, head)
+						write(t, conn, toProxy(head, o))
 						writeBody(conn, size)
 						select {
 						case <-done:
@@ -239,7 +239,7 @@ func TestRawAnalysisMemoryOfATappedUpload(t *testing.T) {
 			p.RawTap = func(req *http.Request, wire []byte, complete bool) {}
 			conn := dialProxy(t, addr)
 			use := measure(func() {
-				write(t, conn, head)
+				write(t, conn, toProxy(head, o))
 				writeBody(conn, size)
 				select {
 				case <-done:
@@ -269,7 +269,7 @@ func TestRawAnalysisMemoryOfAChunkLineThatNeverEnds(t *testing.T) {
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
 	use := measure(func() {
-		write(t, conn, "POST /upload HTTP/1.1\r\nHost: "+o+"\r\nTransfer-Encoding: chunked\r\n\r\n")
+		write(t, conn, toProxy("POST /upload HTTP/1.1\r\nHost: "+o+"\r\nTransfer-Encoding: chunked\r\n\r\n", o))
 		writeBody(conn, sent) // no end of line
 	})
 	report(t, use, sent)
@@ -302,7 +302,7 @@ func TestRawAnalysisMemoryOfIdleSessions(t *testing.T) {
 			t.Fatalf("net.Dial(): %v", err)
 		}
 		conns = append(conns, conn)
-		if _, err := io.WriteString(conn, request); err != nil {
+		if _, err := io.WriteString(conn, toProxy(request, o)); err != nil {
 			t.Fatalf("write: %v", err)
 		}
 		if _, err := io.ReadFull(conn, []byte(response)); err != nil {
@@ -411,7 +411,7 @@ func benchmarkExchange(b *testing.B, raw, read bool, staleCheck time.Duration) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := io.WriteString(conn, request); err != nil {
+		if _, err := io.WriteString(conn, toProxy(request, ol.Addr().String())); err != nil {
 			b.Fatalf("write: %v", err)
 		}
 		if _, err := io.ReadFull(conn, res); err != nil {

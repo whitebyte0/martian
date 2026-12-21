@@ -63,7 +63,7 @@ func TestRawAnalysisRequestSentAgainWhenAWriteFails(t *testing.T) {
 	})
 
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	select {
 	case b := <-got:
 		if string(b) != request {
@@ -101,7 +101,7 @@ func TestRawAnalysisUnfinishedLineIsPassedOn(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, "GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+	write(t, conn, toProxy("GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n", o))
 	if r := readFull(t, conn, len(response)); r != response {
 		t.Fatalf("the client received %q, want %q", r, response)
 	}
@@ -137,7 +137,7 @@ func TestRawAnalysisLateRequestIsDropped(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, "GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+	write(t, conn, toProxy("GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n", o))
 	if r := readFull(t, conn, len(response)); r != response {
 		t.Fatalf("the client received %q, want %q", r, response)
 	}
@@ -174,7 +174,7 @@ func TestRawAnalysisDownloadAbandonedByTheClient(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, "GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+	write(t, conn, toProxy("GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n", o))
 	readFull(t, conn, 64*1024)
 	conn.Close()
 
@@ -227,7 +227,7 @@ func TestRawAnalysisModifierPutsBackSeekableBody(t *testing.T) {
 			p.SetRequestModifier(tm)
 
 			conn := dialProxy(t, addr)
-			write(t, conn, strings.ReplaceAll(request, "ORIGIN", o))
+			write(t, conn, toProxy(strings.ReplaceAll(request, "ORIGIN", o), o))
 			select {
 			case b := <-got:
 				if string(b) != want {
@@ -245,35 +245,34 @@ func TestRawAnalysisModifierPutsBackSeekableBody(t *testing.T) {
 
 // A request target net/http does not parse may still be one the origin
 // understands: it reaches the origin. Of an absolute-form one, the origin
-// gets what follows the authority, as it was written.
+// gets what follows the authority, as it was written. One with no authority
+// at all is what a client writes to an origin server: it comes through a
+// tunnel, where that is what the request line looks like.
 func TestRawAnalysisTargetsNetHTTPRejects(t *testing.T) {
 	const response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
-	for _, tc := range []struct{ line, originLine string }{
-		{"OPTIONS * HTTP/1.1", "OPTIONS * HTTP/1.1"},
-		{"GET /a%zz HTTP/1.1", "GET /a%zz HTTP/1.1"},
-		{"GET http://[::1/ HTTP/1.1", "GET / HTTP/1.1"},
-		{"GET http://user:pw@ORIGIN/p HTTP/1.1", "GET /p HTTP/1.1"},
+	for _, tc := range []struct {
+		line, originLine string
+		tunnel           bool // the request comes through a MITM'd connection
+	}{
+		{"GET /a%zz HTTP/1.1", "GET /a%zz HTTP/1.1", false},
+		{"OPTIONS * HTTP/1.1", "OPTIONS * HTTP/1.1", true},
+		{"GET http://user:pw@ORIGIN/p HTTP/1.1", "GET /p HTTP/1.1", false},
 	} {
 		t.Run(tc.line, func(t *testing.T) {
-			got := make(chan []byte, 1)
-			o, setHandler := pendingOrigin(t)
-			request := strings.ReplaceAll(tc.line, "ORIGIN", o) + "\r\nHost: " + o + "\r\n\r\n"
-			want := strings.ReplaceAll(tc.originLine, "ORIGIN", o) + "\r\nHost: " + o + "\r\n\r\n"
-			setHandler(canned(t, len(want), response, got))
-
-			_, addr := rawProxy(t)
-			conn := dialProxy(t, addr)
-			write(t, conn, request)
-			select {
-			case b := <-got:
-				if string(b) != want {
-					t.Errorf("the origin received %q, want %q", b, want)
-				}
-			case <-time.After(rawTestTimeout):
-				t.Fatal("the origin did not receive the request")
+			var o, toOrigin, toClient string
+			request := tc.line + "\r\nHost: ORIGIN\r\n\r\n"
+			sent := tc.originLine + "\r\nHost: ORIGIN\r\n\r\n"
+			if tc.tunnel {
+				o, toOrigin, toClient = mitmWireSent(t, request, sent, response)
+			} else {
+				_, addr := rawProxy(t)
+				o, toOrigin, toClient = wireSent(t, addr, request, sent, response)
 			}
-			if r := readFull(t, conn, len(response)); r != response {
-				t.Errorf("the client received %q, want %q", r, response)
+			if want := strings.ReplaceAll(sent, "ORIGIN", o); toOrigin != want {
+				t.Errorf("the origin received\n got %q\nwant %q", toOrigin, want)
+			}
+			if toClient != response {
+				t.Errorf("the client received %q, want %q", toClient, response)
 			}
 		})
 	}
@@ -377,7 +376,7 @@ func TestRawAnalysisRawStreamAsksTheProxyFuncWithARequest(t *testing.T) {
 	})
 
 	conn := dialProxy(t, addr)
-	write(t, conn, "NOT-HTTP /x\r\nHost: "+o+"\r\n\r\n")
+	write(t, conn, "NOT-HTTP http://"+o+"/x HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
 	conn.Close()
 
 	select {

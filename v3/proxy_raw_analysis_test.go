@@ -170,14 +170,14 @@ func TestRawAnalysisRetryWhenOriginIsGone(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, l.Addr().String()))
 	if r := readFull(t, conn, len(response)); r != response {
 		t.Fatalf("the client received %q, want %q", r, response)
 	}
 	<-served
 	l.Close()
 
-	write(t, conn, request)
+	write(t, conn, toProxy(request, l.Addr().String()))
 	br := bufio.NewReader(conn)
 	res, err := http.ReadResponse(br, nil)
 	if err != nil {
@@ -226,13 +226,13 @@ func TestRawAnalysisErrorResponseEndsTheConnection(t *testing.T) {
 
 	_, addr := rawProxy(t)
 	conn := dialProxy(t, addr)
-	write(t, conn, request)
+	write(t, conn, toProxy(request, l.Addr().String()))
 	if r := readFull(t, conn, len(response)); r != response {
 		t.Fatalf("the client received %q, want %q", r, response)
 	}
 	<-served
 
-	write(t, conn, request) // the origin's connection is gone
+	write(t, conn, toProxy(request, l.Addr().String())) // the origin's connection is gone
 	br := bufio.NewReader(conn)
 	res, err := http.ReadResponse(br, nil)
 	if err != nil {
@@ -284,7 +284,7 @@ func TestRawAnalysisUpgradeAnsweredNormally(t *testing.T) {
 	before := rawGoroutines()
 	p, l := listeningProxy(t)
 	conn := dialProxy(t, l.Addr().String())
-	write(t, conn, upgrade)
+	write(t, conn, toProxy(upgrade, o))
 	select {
 	case r := <-got:
 		if r != "/socket" {
@@ -297,7 +297,7 @@ func TestRawAnalysisUpgradeAnsweredNormally(t *testing.T) {
 		t.Fatalf("the client received %q, want %q", r, refused)
 	}
 
-	write(t, conn, next)
+	write(t, conn, toProxy(next, o))
 	select {
 	case r := <-got:
 		if r != "/" {
@@ -352,7 +352,7 @@ func TestRawAnalysisClientGoneBeforeTheSwitch(t *testing.T) {
 	if tc, ok := conn.(*net.TCPConn); ok {
 		tc.SetLinger(0)
 	}
-	write(t, conn, request)
+	write(t, conn, toProxy(request, o))
 	// The request is at the origin before the connection goes away.
 	select {
 	case <-got:
@@ -452,7 +452,7 @@ func TestRawAnalysisOriginSilentAfterClientGone(t *testing.T) {
 	p.RawCloseDelay = 300 * time.Millisecond
 	before := rawGoroutines()
 	conn := dialProxy(t, addr)
-	write(t, conn, "GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n")
+	write(t, conn, toProxy("GET / HTTP/1.1\r\nHost: "+o+"\r\n\r\n", o))
 	select {
 	case <-gotHead:
 	case <-time.After(rawTestTimeout):
@@ -644,7 +644,7 @@ func TestRawAnalysisSessionsEndCleanly(t *testing.T) {
 			before := rawGoroutines()
 			_, addr := rawProxy(t)
 			conn := dialProxy(t, addr)
-			write(t, conn, strings.ReplaceAll(tc.request, "ORIGIN", o))
+			write(t, conn, toProxy(strings.ReplaceAll(tc.request, "ORIGIN", o), o))
 			tc.read(t, conn)
 			conn.Close()
 			waitRawGoroutines(t, before)

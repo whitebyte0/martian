@@ -79,11 +79,18 @@ func (s *Modifier) ModifyRequest(req *http.Request) error {
 // will be a 404. ModifyResponse will return a 404 for any path that is defined in s.explictPaths
 // and that does not exist locally, even if that file does exist in s.rootPath.
 func (s *Modifier) ModifyResponse(res *http.Response) error {
-	reqpth := filepath.Clean(res.Request.URL.Path)
-	fpth := filepath.Join(s.rootPath, reqpth)
+	// The path of the URL is written with slashes, and so is a mapping: neither
+	// is a path of the file system. The mapping is looked up by the path as it
+	// is written, whatever the separator of the file system is.
+	reqpth := path.Clean(res.Request.URL.Path)
+	if mapped, ok := s.explicitPaths[reqpth]; ok {
+		reqpth = mapped
+	}
 
-	if _, ok := s.explicitPaths[reqpth]; ok {
-		fpth = filepath.Join(s.rootPath, s.explicitPaths[reqpth])
+	fpth, ok := s.filePath(reqpth)
+	if !ok {
+		res.StatusCode = http.StatusNotFound
+		return nil
 	}
 
 	f, err := os.Open(fpth)
@@ -218,6 +225,26 @@ func (s *Modifier) ModifyResponse(res *http.Response) error {
 // file paths rooted at s.rootPath.
 func (s *Modifier) SetExplicitPathMappings(ep map[string]string) {
 	s.explicitPaths = ep
+}
+
+// filePath is the file that p names under rootPath, p being a path written
+// with slashes, as the path of a URL or a mapping is. ok is false when p names
+// no file under rootPath: one that climbs out of it, or that the file system
+// has no name for, as the name of a device has none on Windows. Such a request
+// is answered with a 404.
+func (s *Modifier) filePath(p string) (fpth string, ok bool) {
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimPrefix(path.Clean(p), "/")
+	if p == "" {
+		p = "."
+	}
+	p = filepath.FromSlash(p)
+	if !filepath.IsLocal(p) {
+		return "", false
+	}
+	return filepath.Join(s.rootPath, p), true
 }
 
 func modifierFromJSON(b []byte) (*parse.Result, error) {

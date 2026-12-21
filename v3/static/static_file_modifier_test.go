@@ -21,6 +21,8 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/whitebyte0/martian/v3"
@@ -439,5 +441,62 @@ func TestStaticModifierSingleRangeRequest(t *testing.T) {
 
 	if got, want := res.Header.Get("Content-Type"), "text/plain; charset=utf-8"; got != want {
 		t.Errorf("res.Header.Get('Content-Type'): got %v, want %v", got, want)
+	}
+}
+
+// The path of a URL is read with slashes, as it is written: with the separator
+// of the file system in it, it cannot climb out of the root. Nor is a name
+// served that the file system has no file for, as the name of a device.
+func TestPathOutOfRootIsNotFound(t *testing.T) {
+	tmpdir, err := ioutil.TempDir("", "test_static_modifier_out_of_root_")
+	if err != nil {
+		t.Fatalf("ioutil.TempDir(): got %v, want no error", err)
+	}
+	defer os.RemoveAll(tmpdir)
+
+	// A file one directory above the root.
+	outside, err := ioutil.TempFile(filepath.Dir(tmpdir), "sfmtest_outside_")
+	if err != nil {
+		t.Fatalf("ioutil.TempFile(): got %v, want no error", err)
+	}
+	defer os.Remove(outside.Name())
+	if _, err := outside.WriteString("outside the root"); err != nil {
+		t.Fatalf("outside.WriteString(): got %v, want no error", err)
+	}
+	outside.Close()
+
+	// The path of a URL that leads up to that file on a file system with "\" as
+	// its separator, and the name of a device of Windows.
+	for _, target := range []string{"/..%5C" + filepath.Base(outside.Name()), "/NUL"} {
+		req, err := http.NewRequest("GET", target, nil)
+		if err != nil {
+			t.Fatalf("NewRequest(%q): got %v, want no error", target, err)
+		}
+
+		martian.TestContext(req, nil, nil)
+
+		res := proxyutil.NewResponse(http.StatusOK, nil, req)
+
+		mod := NewModifier(tmpdir)
+		if err := mod.ModifyRequest(req); err != nil {
+			t.Fatalf("ModifyRequest(): got %v, want no error", err)
+		}
+		if err := mod.ModifyResponse(res); err != nil {
+			t.Fatalf("ModifyResponse(): got %v, want no error", err)
+		}
+
+		if got, want := res.StatusCode, http.StatusNotFound; got != want {
+			t.Errorf("res.StatusCode for %q: got %v, want %v", target, got, want)
+		}
+
+		got, err := ioutil.ReadAll(res.Body)
+		if err != nil {
+			t.Fatalf("ioutil.ReadAll(): got %v, want no error", err)
+		}
+		res.Body.Close()
+
+		if want := "outside the root"; strings.Contains(string(got), want) {
+			t.Errorf("res.Body for %q: got %q, want nothing of %q", target, got, want)
+		}
 	}
 }

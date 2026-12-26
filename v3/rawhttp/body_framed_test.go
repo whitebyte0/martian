@@ -51,3 +51,35 @@ func TestBodyFramed(t *testing.T) {
 		})
 	}
 }
+
+// RawCopy gives what was read of a body, framing and all, as a copy of its
+// own: the bytes stay for the proxy to write on.
+func TestBodyRawCopy(t *testing.T) {
+	raw := "5\r\nhello\r\n0\r\n\r\n"
+	b := NewBody(bufio.NewReader(bytes.NewReader([]byte(raw))), Frame{Kind: FramingChunked})
+	io.ReadAll(b)
+
+	got := b.RawCopy()
+	if string(got) != raw {
+		t.Fatalf("RawCopy() = %q, want %q", got, raw)
+	}
+	// A copy: what is done to it does not reach the bytes of the body.
+	got[0] = '9'
+	if again := b.RawCopy(); string(again) != raw {
+		t.Errorf("RawCopy() = %q after a change to the first copy, want %q", again, raw)
+	}
+	// The bytes are still there for the proxy, which takes them.
+	if taken := b.TakeRaw(); string(taken) != raw {
+		t.Errorf("TakeRaw() = %q, want %q", taken, raw)
+	}
+	if left := b.RawCopy(); len(left) != 0 {
+		t.Errorf("RawCopy() = %q after TakeRaw, want nothing", left)
+	}
+
+	// What was read of a body that is not whole is there too.
+	cut := NewBody(bufio.NewReader(bytes.NewReader([]byte("5\r\nhel"))), Frame{Kind: FramingChunked})
+	io.ReadAll(cut)
+	if got := cut.RawCopy(); string(got) != "5\r\nhel" {
+		t.Errorf("RawCopy() = %q for a body cut short, want %q", got, "5\r\nhel")
+	}
+}

@@ -330,6 +330,14 @@ func (b *Body) TakeRaw() []byte {
 	return b.raw.Next(b.raw.Len())
 }
 
+// RawCopy returns a copy of the raw bytes read from the body since the last
+// TakeRaw, with their framing. A modifier that keeps what the origin sent
+// takes a copy: the bytes themselves are written on by the proxy, and only it
+// takes them.
+func (b *Body) RawCopy() []byte {
+	return bytes.Clone(b.raw.Bytes())
+}
+
 // Done reports whether the end of the body was reached.
 func (b *Body) Done() bool { return b.eof && b.err == nil }
 
